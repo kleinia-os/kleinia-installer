@@ -1,32 +1,134 @@
-.large-button {
-    min-width: 96px;
+/* Klein blue belongs to the brand surfaces below. Everything else follows libadwaita. */
+:root {
+    --klein: #002fa7;
+    --klein-light: #0033b4;
+    --klein-deep: #001f7a;
+    --klein-text: #ffffff;
+    --klein-text-soft: #d3dcff;
+    --klein-text-idle: #9fb1f5;
 }
 
-.installation-bento-card {
-    padding: unset;
-    border-radius: 16px;
-    background-repeat: no-repeat;
-    background-position: center;
-    background-size: cover;
-    transition: none;
+.brand {
+    color: var(--klein-text);
+    background: linear-gradient(to bottom, var(--klein-light), var(--klein) 45%, var(--klein-deep));
 }
 
-.installation-bento-card:hover {
-    color: @accent_color;
+.brand headerbar {
+    color: var(--klein-text);
+    background: none;
+    box-shadow: none;
 }
 
-.installation-bento-card:hover .content-block {
-    background: @surface_container_high_bg_color;
+.brand :focus-visible {
+    outline-color: color-mix(in srgb, var(--klein-text) 80%, transparent);
 }
 
-.installation-bento-card.welcome-card {
-    background-image: url("kleinia-welcome-light.webp");
+.brand-greeting {
+    font-size: 3.1rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.08;
 }
 
-.installation-bento-card.help-card {
-    background-image: url("kleinia-docs-light.webp");
+.brand-title {
+    font-size: 4.6rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.05;
 }
 
-.installation-bento-card.contribute-card {
-    background-image: url("kleinia-community-light.webp");
+.brand-body {
+    color: var(--klein-text-soft);
+    font-size: 1.2rem;
+    line-height: 1.45;
+}
+
+.brand-caption {
+    color: var(--klein-text-soft);
+}
+
+.compact .brand-greeting {
+    font-size: 2.3rem;
+}
+
+.compact .brand-title {
+    font-size: 3rem;
+}
+
+.brand button.pill {
+    color: var(--klein-text);
+    background: color-mix(in srgb, var(--klein-text) 15%, transparent);
+}
+
+.brand button.pill:hover {
+    background: color-mix(in srgb, var(--klein-text) 22%, transparent);
+}
+
+.brand button.pill:active {
+    background: color-mix(in srgb, var(--klein-text) 30%, transparent);
+}
+
+.brand button.pill.brand-primary {
+    color: var(--klein);
+    background: var(--klein-text);
+}
+
+.brand button.pill.brand-primary:hover {
+    background: color-mix(in srgb, var(--klein-text) 91%, var(--klein));
+}
+
+.brand button.pill.brand-primary:active {
+    background: color-mix(in srgb, var(--klein-text) 82%, var(--klein));
+}
+
+.brand progressbar > trough {
+    min-height: 6px;
+    background: color-mix(in srgb, var(--klein-text) 18%, transparent);
+}
+
+.brand progressbar > trough > progress {
+    min-height: 6px;
+    background: var(--klein-text);
+}
+
+.phase {
+    color: var(--klein-text-idle);
+    font-size: 1.1rem;
+}
+
+.phase.done {
+    color: var(--klein-text-soft);
+}
+
+.phase.active {
+    color: var(--klein-text);
+    font-weight: 700;
+}
+
+.phase .waiting {
+    min-width: 11px;
+    min-height: 11px;
+    margin: 0 1px;
+    border: 1.5px solid currentColor;
+    border-radius: 999px;
+}
+
+.notice {
+    padding: 14px 18px;
+    border-radius: var(--card-radius, 12px);
+    background: color-mix(in srgb, var(--warning-bg-color) 14%, var(--card-bg-color));
+}
+
+.notice > image {
+    color: var(--warning-color);
+}
+
+.log {
+    padding: 12px 18px;
+    background: none;
+}
+
+/* keep messages clear of the buttons at the bottom of a page */
+toastoverlay > toast {
+    margin-bottom: 96px;
 }

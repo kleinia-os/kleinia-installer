@@ -28,7 +28,7 @@ We have considered using distinst, but we have decided to write our own installe
 To build Readymade, you need to have the following dependencies installed:
 
 - GTK4
-- libhelium
+- libadwaita 1.6 or later
 - Rust
 
 To build Readymade, simply run:
@@ -70,6 +70,16 @@ sudo losetup --partscan --show -f test.img # Attach the file to a free loop devi
 ```
 
 Note how loop devices become valid install targets within debug builds, select the one corresponding to the device noted in the prior commands.
+
+### Working on the interface
+
+The `demo` feature replaces everything that touches the system with canned data. A demo build contains no code that can partition, unmount or restart anything, and it never contacts Sentry.
+
+```sh
+READYMADE_CONFIG=distro/kleinia/runtime/etc/readymade/readymade.toml cargo run --features demo
+```
+
+`READYMADE_DEMO` selects what the canned data looks like: `ok` (the default), `scan`, `scan-failed`, `no-disk`, `busy`, `open`, `unmount-failed`, `efi`, `fail`, `refused` or `bios`. `READYMADE_DEMO_STEP_MS` sets how long each installation phase takes.
 
 ## Debugging
 
@@ -143,7 +153,6 @@ Example configuration file:
 ```toml
 [distro]
 name = "Ultramarine Linux"
-icon = "fedora-logo-icon" # optional
 bios_support = true # false by default
 
 [install]

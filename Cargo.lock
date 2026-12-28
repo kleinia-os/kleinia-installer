@@ -2387,38 +2387,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kurage"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f09bdd3a13b3e4c38a0094b684ee3fcfe89979e8ae6db8069ecfb26030555fe0"
-dependencies = [
- "kurage_macro_rules",
- "kurage_proc_macros",
-]
-
-[[package]]
-name = "kurage_macro_rules"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e0adf3e872365f3ef4230acfdea771def6db6e8dd5dcfdd1163fed3f0448182"
-dependencies = [
- "paste",
- "relm4",
- "tracing",
-]
-
-[[package]]
-name = "kurage_proc_macros"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b849c0209bf6715a212cb5aedea88f8a644a2a0b32776eda85a837cecac72a82"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.115",
-]
-
-[[package]]
 name = "language-tags"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2443,35 +2411,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
-name = "libc"
-version = "0.2.186"
+name = "libadwaita"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
-
-[[package]]
-name = "libhelium"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a212633093424ab83523894941ffcb6f0bf2f7d88203c3ca35863208e485f1a6"
+checksum = "500135d29c16aabf67baafd3e7741d48e8b8978ca98bac39e589165c8dc78191"
 dependencies = [
- "bitflags",
- "futures-channel",
- "gdk-pixbuf",
  "gdk4",
  "gio 0.20.12",
  "glib 0.20.12",
  "gtk4",
+ "libadwaita-sys",
  "libc",
- "libhelium-sys",
- "once_cell",
  "pango",
 ]
 
 [[package]]
-name = "libhelium-sys"
-version = "0.12.0"
+name = "libadwaita-sys"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34f397ddc6334cb7736ce9f240330527c57816368a8f339cf30531695fc028fe"
+checksum = "6680988058c2558baf3f548a370e4e78da3bf7f08469daa822ac414842c912db"
 dependencies = [
  "gdk4-sys",
  "gio-sys 0.20.10",
@@ -2482,6 +2440,12 @@ dependencies = [
  "pango-sys",
  "system-deps",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.186"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "libloading"
@@ -3421,19 +3385,18 @@ dependencies = [
 name = "readymade"
 version = "0.12.5"
 dependencies = [
+ "bytesize",
  "color-eyre",
  "const_format",
  "educe",
  "filesystem-table",
- "freedesktop-desktop-entry",
  "glib-build-tools",
  "gtk4",
  "i18n-embed",
  "i18n-embed-fl",
  "ipc-channel",
  "itertools 0.14.0",
- "kurage",
- "libhelium",
+ "libadwaita",
  "libreadymade",
  "lsblk",
  "no_color",
@@ -3457,7 +3420,6 @@ dependencies = [
  "tracing-journald",
  "tracing-subscriber",
  "tracing-test",
- "with_builtin_macros",
 ]
 
 [[package]]
@@ -3553,6 +3515,7 @@ dependencies = [
  "fragile",
  "futures",
  "gtk4",
+ "libadwaita",
  "once_cell",
  "relm4-css",
  "relm4-macros",
@@ -5786,26 +5749,6 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser",
-]
-
-[[package]]
-name = "with_builtin_macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24deb3cd6e530e7617b12b1f0f1ce160a3a71d92feb351c4db5156d1d10e398a"
-dependencies = [
- "with_builtin_macros-proc_macros",
-]
-
-[[package]]
-name = "with_builtin_macros-proc_macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2259ae9b1285596f1ee52ce8f627013c65853d4d7f271cb10bfe2d048769804a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]

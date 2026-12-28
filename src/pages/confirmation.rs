@@ -1,408 +1,355 @@
-use std::{os::unix::fs::FileTypeExt, path::PathBuf, process::Command, time::Duration};
+use crate::{
+    cfg::InstallationType,
+    pages::installationtype::installation_type_name,
+    prelude::*,
+    step::{Notice, StepView, Ticker, describe_problem, value_row, when_shown},
+    system::{self, DiskProblem},
+};
+use gtk::glib;
+use libreadymade::disks::Disk;
+use std::time::Duration;
 
-use crate::{cfg::InstallationType, prelude::*};
+/// How often to check that the disk is still free while the page is shown.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-page!(Confirmation {
-    problem: Option<Problem>,
-    root: libhelium::ViewMono,
-    warns: Vec<Warning>,
-    warn_dialog: Option<Controller<Warning>>,
-}:
-    init(root, sender, model, widgets) {
-        gtk::glib::timeout_add(Duration::from_secs(1), move || {
-            sender.input(Self::Input::Check);
-            gtk::glib::ControlFlow::Continue
-        });
-        model.root = root;
-    }
-
-    update(self, message, sender) {
-        WarnCancel => {
-            self.clear_warning_dialog();
-            self.warns.clear();
-        },
-        WarnConfirm => {
-            self.clear_warning_dialog();
-            if !self.show_next_warning(&sender) {
-                sender
-                    .output(Self::Output::StartInstallation)
-                    .unwrap();
-
-                sender
-                    .output(Self::Output::Navigate(NavigationAction::GoTo(
-                        Page::Installation,
-                    )))
-                    .unwrap();
-            }
-        },
-        StartInstallation => {
-            self.warns = Warning::list().collect_vec();
-            self.clear_warning_dialog();
-            if !self.show_next_warning(&sender) {
-                sender
-                    .output(Self::Output::StartInstallation)
-                    .unwrap();
-
-                sender
-                    .output(Self::Output::Navigate(NavigationAction::GoTo(
-                        Page::Installation,
-                    )))
-                    .unwrap();
-            }
-        },
-        Check => {
-            self.problem = Problem::detect();
-        }
-    } => { StartInstallation }
-
-    gtk::CenterBox {
-        set_orientation: gtk::Orientation::Horizontal,
-        set_valign: gtk::Align::Center,
-        set_vexpand: true,
-
-        #[wrap(Some)]
-        set_start_widget = &gtk::Box {
-            set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 2,
-            set_vexpand: true,
-            set_hexpand: true,
-            set_valign: gtk::Align::Center,
-            set_halign: gtk::Align::Center,
-
-            gtk::Image {
-                set_icon_name: Some("drive-harddisk"),
-                inline_css: "-gtk-icon-size: 128px"
-            },
-
-            gtk::Label {
-                #[watch]
-                set_label: &APPLICATION_STATE.read().destination_disk.clone().map(|d| d.disk_name).unwrap_or_default(),
-                inline_css: "font-size: 16px; font-weight: bold"
-            },
-
-            gtk::Label {
-                #[watch]
-                set_label: &APPLICATION_STATE.read().destination_disk.clone().map(|d| d.os_name.unwrap_or_else(|| t!("unknown-os"))).unwrap_or_default(),
-            }
-        },
-
-        #[wrap(Some)]
-        set_center_widget = &gtk::Image {
-            set_icon_name: Some("go-next-symbolic"),
-            inline_css: "-gtk-icon-size: 64px",
-            set_margin_horizontal: 16,
-        },
-
-        #[wrap(Some)]
-        set_end_widget = &gtk::Box {
-            set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 2,
-            set_vexpand: true,
-            set_hexpand: true,
-            set_valign: gtk::Align::Center,
-            set_halign: gtk::Align::Center,
-
-            gtk::Image {
-                set_icon_name: Some("drive-harddisk"),
-                inline_css: "-gtk-icon-size: 128px"
-            },
-
-            gtk::Label {
-                #[watch]
-                set_label: &APPLICATION_STATE.read().destination_disk.clone().map(|d| d.disk_name).unwrap_or_default(),
-                inline_css: "font-size: 16px; font-weight: bold"
-            },
-
-            gtk::Label {
-                set_label: &crate::CONFIG.read().distro.name,
-            }
-        }
-    },
-
-    // relm4 doesn't support if lets
-    gtk::Label {
-        #[watch]
-        set_label: &model.problem.as_ref().map(Problem::msg).unwrap_or_default(),
-        set_use_markup: true,
-        add_css_class: "error",
-    },
-
-    gtk::Box {
-        set_orientation: gtk::Orientation::Horizontal,
-        set_spacing: 4,
-
-        libhelium::Button {
-            set_is_pill: true,
-            #[watch]
-            set_label: &t!("prev"),
-            add_css_class: "large-button",
-            connect_clicked => ConfirmationPageMsg::Navigate(NavigationAction::GoTo(
-                    crate::Page::InstallationType
-            )),
-        },
-
-        gtk::Box {
-            set_hexpand: true,
-        },
-
-        libhelium::Button {
-            #[watch]
-            set_sensitive: model.problem.is_none(),
-            set_is_pill: true,
-            #[watch]
-            set_label: &t!("page-welcome-install"),
-            add_css_class: "large-button",
-            add_css_class: "destructive-action",
-            connect_clicked => ConfirmationPageMsg::StartInstallation
-        },
-    }
-);
-
-impl ConfirmationPage {
-    fn clear_warning_dialog(&mut self) {
-        if let Some(ctrl) = self.warn_dialog.take() {
-            let dialog = ctrl.widget();
-            if let Some(overlay) = self.overlay_widget()
-                && dialog.parent().is_some()
-            {
-                overlay.remove_overlay(dialog);
-            }
-            libhelium::prelude::HeDialogExt::set_visible(dialog, false);
-        }
-    }
-
-    fn show_next_warning(&mut self, sender: &relm4::ComponentSender<Self>) -> bool {
-        if let Some(warn) = self.warns.pop() {
-            if let Some(overlay) = self.overlay_widget() {
-                let ctrl = warn.pop(&overlay, sender);
-                self.warn_dialog = Some(ctrl);
-                true
-            } else {
-                tracing::warn!(
-                    "application overlay unavailable; cannot show confirmation warning dialog"
-                );
-                false
-            }
-        } else {
-            false
-        }
-    }
-}
-
-impl ConfirmationPage {
-    fn overlay_widget(&self) -> Option<gtk::Overlay> {
-        let root = &self.root;
-        let widget: &gtk::Widget = root.upcast_ref();
-        widget
-            .ancestor(gtk::Overlay::static_type())
-            .and_then(|ancestor| ancestor.downcast::<gtk::Overlay>().ok())
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Problem {
-    DeviceMounted(String, PathBuf),
-    DevBlkOpen(String, Vec<usize>),
-}
-
-impl Problem {
-    fn detect() -> Option<Self> {
-        let Some(disk) = &APPLICATION_STATE.read().destination_disk else {
-            return None;
-        };
-        let disk = &disk.devpath.to_string_lossy();
-        // assumes partition devpath must starts with disk devpath
-        if let Some(dev) = lsblk::Mount::list()
-            .inspect_err(|e| tracing::error!(?e, "cannot list mounts"))
-            .into_iter()
-            .flatten()
-            .find(|dev| dev.device.starts_with(disk.as_ref()))
-        {
-            return Some(Self::DeviceMounted(dev.device, dev.mountpoint));
-        }
-        if let Some(procs) = find_open_block_devices(disk.as_ref())
-            .ok()
-            .filter(|procs| !procs.is_empty())
-        {
-            return Some(Self::DevBlkOpen(disk.to_string(), procs));
-        }
-        None
-    }
-    fn msg(&self) -> String {
-        match self {
-            Self::DeviceMounted(dev, mp) => t!(
-                "page-confirmation-problem-device-mounted",
-                dev = dev,
-                mountpoint = mp.to_string_lossy().to_string(),
-            ),
-            Self::DevBlkOpen(dev, pids) => t!(
-                "page-confirmation-problem-devblkopen",
-                dev = dev,
-                pids = pids.iter().join(", "),
-            ),
-        }
-    }
-}
-
-fn find_open_block_devices(device: &str) -> std::io::Result<Vec<usize>> {
-    use std::fs::read_dir;
-    Ok(read_dir("/proc")?
-        .filter_map(Result::ok)
-        .filter_map(|f| f.file_name().to_string_lossy().parse().ok())
-        .flat_map(|pid: usize| {
-            read_dir(format!("/proc/{pid}/fd"))
-                .into_iter()
-                .flat_map(Iterator::flatten)
-                .filter_map(|fd_entry| fd_entry.path().canonicalize().ok())
-                .filter(|target| target.to_string_lossy().starts_with(device))
-                .filter_map(|target| target.metadata().ok())
-                .filter_map(move |metadata| metadata.file_type().is_block_device().then_some(pid))
-        })
-        .collect())
-}
-
-#[derive(Debug, Default)]
-enum Warning {
-    #[default]
-    EfiPartFound, // #110
-}
-
-impl Warning {
-    fn efi_part_found() -> Option<Self> {
-        Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "lsblk {} -o parttype | grep 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'",
-                APPLICATION_STATE
-                    .read()
-                    .destination_disk
-                    .as_ref()
-                    .unwrap()
-                    .devpath
-                    .display()
-            ))
-            .status()
-            .expect("cannot execute sh")
-            .success()
-            .then_some(Self::EfiPartFound)
-            .filter(|_| {
-                APPLICATION_STATE.read().installation_type.unwrap() == InstallationType::WholeDisk
-            })
-    }
-
-    fn list() -> impl Iterator<Item = Self> {
-        std::iter::once(Self::efi_part_found()).flatten()
-    }
-
-    fn title(&self) -> String {
-        match self {
-            Self::EfiPartFound => t!("dialog-confirm-warn-efipartfound-title"),
-        }
-    }
-
-    fn desc(&self) -> String {
-        match self {
-            Self::EfiPartFound => t!("dialog-confirm-warn-efipartfound-desc"),
-        }
-    }
-
-    fn pop(
-        self,
-        overlay: &gtk::Overlay,
-        sender: &ComponentSender<ConfirmationPage>,
-    ) -> Controller<Self> {
-        let root_window = overlay
-            .toplevel_window()
-            .expect("overlay missing toplevel window");
-        let mut ctrl =
-            Self::builder()
-                .launch((self, root_window))
-                .forward(sender.input_sender(), |b| {
-                    if b {
-                        ConfirmationPageMsg::WarnConfirm
-                    } else {
-                        ConfirmationPageMsg::WarnCancel
-                    }
-                });
-        let dialog_widget = ctrl.widget().clone();
-        if dialog_widget.parent().is_none() {
-            overlay.add_overlay(&dialog_widget);
-        }
-        tracing::debug!("show warning dialog");
-        dialog_widget.present();
-        libhelium::prelude::HeDialogExt::set_visible(&dialog_widget, true);
-        // XXX: by design yes this is a memleak but we have no choice
-        ctrl.detach_runtime();
-        ctrl
-    }
+pub struct ConfirmationPage {
+    summary: gtk::ListBox,
+    /// `None` until the first check has finished. The installation can't start before that.
+    check: Option<Option<DiskProblem>>,
+    checking: bool,
+    /// The last checks before starting are running, or their question is open.
+    starting: bool,
+    /// Runs while the page is shown.
+    ticker: Option<Ticker>,
 }
 
 #[derive(Debug)]
-enum WarningMsg {
-    Confirm,
-    Cancel,
+pub enum ConfirmationPageMsg {
+    Update,
+    Shown(bool),
+    Check,
+    Unmount,
+    Start,
+    /// The answer to the question about the EFI partition.
+    EraseEfi(bool),
 }
 
-#[relm4::component]
-impl relm4::SimpleComponent for Warning {
-    type Init = (Self, gtk::Window);
-    type Input = WarningMsg;
-    type Output = bool;
+#[derive(Debug)]
+pub enum ConfirmationPageCmd {
+    Checked(Option<DiskProblem>),
+    Unmounted(String, Result<()>),
+    /// The disk was checked once more, and searched for an EFI partition that would be erased.
+    ReadyToStart(Result<bool, DiskProblem>),
+}
+
+#[relm4::component(pub)]
+impl Component for ConfirmationPage {
+    type Init = ();
+    type Input = ConfirmationPageMsg;
+    type Output = AppMsg;
+    type CommandOutput = ConfirmationPageCmd;
 
     view! {
-        libhelium::Dialog {
-            set_title: &model.title(),
-            set_icon: "dialog-error-symbolic",
-            connect_destroy[sender] => move |_| sender.output(false).unwrap(),
+        adw::NavigationPage {
+            set_tag: Some(Page::Confirmation.tag()),
+            #[watch]
+            set_title: &t!("page-confirmation"),
+            connect_shown => ConfirmationPageMsg::Shown(true),
+            connect_hidden => ConfirmationPageMsg::Shown(false),
 
-            add = &gtk::Box {
-                set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 12,
-                set_margin_horizontal: 16,
-                set_margin_vertical: 16,
-
-                #[name = "desc_label"]
-                gtk::Label {
-                    set_wrap: true,
-                    set_xalign: 0.0,
-                }
+            #[wrap(Some)]
+            #[template]
+            set_child = &StepView {
+                #[template_child]
+                title {
+                    #[watch]
+                    set_label: &if is_custom() {
+                        t!("page-confirmation-title-custom")
+                    } else {
+                        t!("page-confirmation-title", disk = APPLICATION_STATE.read().disk_model())
+                    },
+                },
+                #[template_child]
+                subtitle {
+                    set_visible: false,
+                },
+                #[template_child]
+                content {
+                    #[template]
+                    Notice {
+                        #[watch]
+                        set_visible: model.problem().is_some(),
+                        #[template_child]
+                        title {
+                            #[watch]
+                            set_label: &model.problem_text().0,
+                        },
+                        #[template_child]
+                        body {
+                            #[watch]
+                            set_label: &model.problem_text().1,
+                        },
+                        #[template_child]
+                        button {
+                            #[watch]
+                            set_visible: model.problem_text().2,
+                            #[watch]
+                            set_label: &t!("problem-unmount"),
+                            connect_clicked => ConfirmationPageMsg::Unmount,
+                        },
+                    },
+                    #[template]
+                    Notice {
+                        #[watch]
+                        set_visible: erased_os().is_some(),
+                        #[template_child]
+                        title {
+                            #[watch]
+                            set_label: &t!("page-confirmation-os-title", os = erased_os().unwrap_or_default()),
+                        },
+                        #[template_child]
+                        body {
+                            #[watch]
+                            set_label: &t!("page-confirmation-os-body"),
+                        },
+                    },
+                    #[local_ref]
+                    summary -> gtk::ListBox {
+                        add_css_class: "boxed-list",
+                        set_selection_mode: gtk::SelectionMode::None,
+                    },
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        set_justify: gtk::Justification::Center,
+                        set_wrap: true,
+                        #[watch]
+                        set_visible: erased_os().is_none(),
+                        #[watch]
+                        set_label: &if is_custom() {
+                            t!("page-confirmation-custom-note")
+                        } else {
+                            t!("page-confirmation-erase-note")
+                        },
+                    },
+                },
+                #[template_child]
+                actions {
+                    #[name = "start"]
+                    gtk::Button {
+                        add_css_class: "pill",
+                        add_css_class: "destructive-action",
+                        #[watch]
+                        set_sensitive: model.check == Some(None) && !model.starting,
+                        #[watch]
+                        set_label: &if is_custom() {
+                            t!("page-confirmation-install")
+                        } else {
+                            t!("page-confirmation-erase")
+                        },
+                        connect_clicked => ConfirmationPageMsg::Start,
+                    },
+                },
             },
-
-            #[name = "btn_confirm"]
-            set_primary_button = &libhelium::Button {
-                set_label: &t!("dialog-installtype-confirm"),
-                connect_clicked[sender] => move |_| sender.input(WarningMsg::Confirm),
-            },
-
-            connect_destroy[sender] => move |_| sender.input(WarningMsg::Cancel),
-
-
-            // set_cancel_button = &libhelium::Button {
-            //     set_label: &t!("dialog-installtype-cancel"),
-            //     connect_clicked[sender] => move |_| sender.input(WarningMsg::Cancel),
-            // },
-            // set_secondary_button = &libhelium::Button {
-            //     set_label: &t!("dialog-installtype-cancel"),
-            //     connect_activate[sender] => move |_| sender.input(WarningMsg::Cancel),
-            // },
-        },
+        }
     }
 
     fn init(
-        (model, _root_window): Self::Init,
+        (): Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let model = Self {
+            summary: gtk::ListBox::new(),
+            check: None,
+            checking: false,
+            starting: false,
+            ticker: None,
+        };
+        let summary = &model.summary;
         let widgets = view_output!();
-        let _ = &sender;
-        widgets.desc_label.set_label(&model.desc());
+        // Enter must not erase a disk, so there is no default button
+        when_shown(&root, None, &root);
+        APPLICATION_STATE.subscribe(sender.input_sender(), |_| ConfirmationPageMsg::Update);
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>) {
+    fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
-            WarningMsg::Confirm => sender.output(true).unwrap(),
-            WarningMsg::Cancel => sender.output(false).unwrap(),
+            ConfirmationPageMsg::Update => self.summarise(),
+            ConfirmationPageMsg::Shown(true) => {
+                self.check = None;
+                self.starting = false;
+                self.ticker = Some(Ticker::new(CHECK_INTERVAL, sender.input_sender(), || {
+                    ConfirmationPageMsg::Check
+                }));
+                sender.input(ConfirmationPageMsg::Check);
+            }
+            ConfirmationPageMsg::Shown(false) => self.ticker = None,
+            ConfirmationPageMsg::Check => {
+                if let Some(disk) = destination().filter(|_| !self.checking) {
+                    self.checking = true;
+                    sender.spawn_oneshot_command(move || {
+                        ConfirmationPageCmd::Checked(system::disk_problem(&disk.devpath))
+                    });
+                }
+            }
+            ConfirmationPageMsg::Unmount => {
+                if let Some(disk) = destination() {
+                    let model = APPLICATION_STATE.read().disk_model();
+                    sender.spawn_oneshot_command(move || {
+                        ConfirmationPageCmd::Unmounted(model, system::unmount(&disk.devpath))
+                    });
+                }
+            }
+            ConfirmationPageMsg::Start => {
+                if let Some(disk) = destination().filter(|_| !self.starting) {
+                    self.starting = true;
+                    let whole_disk = APPLICATION_STATE.read().installation_type
+                        == Some(InstallationType::WholeDisk);
+                    sender.spawn_oneshot_command(move || {
+                        ConfirmationPageCmd::ReadyToStart(last_checks(&disk, whole_disk))
+                    });
+                }
+            }
+            ConfirmationPageMsg::EraseEfi(true) => {
+                sender.output(AppMsg::StartInstallation).unwrap();
+            }
+            ConfirmationPageMsg::EraseEfi(false) => {
+                self.starting = false;
+                root.grab_focus();
+            }
         }
     }
+
+    fn update_cmd(
+        &mut self,
+        message: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        match message {
+            ConfirmationPageCmd::Checked(problem) => {
+                self.checking = false;
+                self.check = Some(problem);
+            }
+            ConfirmationPageCmd::Unmounted(disk, result) => {
+                let toast = match result {
+                    Ok(()) => t!("problem-unmounted", disk = disk),
+                    Err(err) => {
+                        tracing::error!(?err, "Cannot unmount the disk");
+                        format!("{}: {err}", t!("problem-unmount-failed", disk = disk))
+                    }
+                };
+                sender.output(AppMsg::Toast(toast)).unwrap();
+                sender.input(ConfirmationPageMsg::Check);
+            }
+            ConfirmationPageCmd::ReadyToStart(Ok(true)) => ask_about_efi(root, &sender),
+            ConfirmationPageCmd::ReadyToStart(Ok(false)) => {
+                sender.output(AppMsg::StartInstallation).unwrap();
+            }
+            ConfirmationPageCmd::ReadyToStart(Err(problem)) => {
+                self.starting = false;
+                self.check = Some(Some(problem));
+            }
+        }
+    }
+}
+
+impl ConfirmationPage {
+    fn problem(&self) -> Option<&DiskProblem> {
+        self.check.as_ref().and_then(Option::as_ref)
+    }
+
+    fn problem_text(&self) -> (String, String, bool) {
+        self.problem()
+            .map(|problem| describe_problem(&APPLICATION_STATE.read().disk_model(), problem))
+            .unwrap_or_default()
+    }
+
+    fn summarise(&self) {
+        self.summary.remove_all();
+        let state = APPLICATION_STATE.read();
+        let (Some(disk), Some(installation_type)) =
+            (&state.destination_disk, state.installation_type)
+        else {
+            return;
+        };
+        let size = glib::format_size(disk.size.as_u64());
+        let mut rows = vec![
+            (
+                t!("page-confirmation-system"),
+                CONFIG.read().distro.name.clone(),
+            ),
+            (
+                t!("page-confirmation-disk"),
+                format!("{} · {size}", state.disk_model()),
+            ),
+            (
+                t!("page-confirmation-type"),
+                installation_type_name(installation_type),
+            ),
+        ];
+        if installation_type != InstallationType::Custom {
+            rows.push((
+                t!("page-confirmation-encryption"),
+                match (state.encrypt, state.tpm) {
+                    (false, _) => t!("page-confirmation-encryption-off"),
+                    (true, true) => t!("page-confirmation-encryption-tpm"),
+                    (true, false) => t!("page-confirmation-encryption-password"),
+                },
+            ));
+        }
+        for (title, value) in rows {
+            self.summary.append(&value_row(&title, &value));
+        }
+    }
+}
+
+fn destination() -> Option<Disk> {
+    APPLICATION_STATE.read().destination_disk.clone()
+}
+
+fn is_custom() -> bool {
+    APPLICATION_STATE.read().installation_type == Some(InstallationType::Custom)
+}
+
+/// The system that is lost by installing.
+fn erased_os() -> Option<String> {
+    destination()
+        .filter(|_| !is_custom())
+        .and_then(|disk| disk.os_name)
+}
+
+fn last_checks(disk: &Disk, whole_disk: bool) -> Result<bool, DiskProblem> {
+    if let Some(problem) = system::disk_problem(&disk.devpath) {
+        return Err(problem);
+    }
+    if !whole_disk {
+        return Ok(false);
+    }
+    system::has_efi_partition(&disk.devpath)
+        .map_err(|err| DiskProblem::CheckFailed(format!("{err:#}")))
+}
+
+/// Systems on other disks may boot from the EFI partition of this one.
+fn ask_about_efi(page: &adw::NavigationPage, sender: &ComponentSender<ConfirmationPage>) {
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("dialog-confirm-warn-efipartfound-title")),
+        Some(&t!(
+            "dialog-confirm-warn-efipartfound-desc",
+            disk = APPLICATION_STATE.read().disk_model()
+        )),
+    );
+    dialog.add_responses(&[
+        ("back", &t!("dialog-confirm-warn-efipartfound-cancel")),
+        ("erase", &t!("dialog-confirm-warn-efipartfound-confirm")),
+    ]);
+    dialog.set_response_appearance("erase", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("back"));
+    dialog.set_close_response("back");
+    let sender = sender.clone();
+    dialog.connect_response(None, move |_, response| {
+        sender.input(ConfirmationPageMsg::EraseEfi(response == "erase"));
+    });
+    dialog.present(Some(page));
 }

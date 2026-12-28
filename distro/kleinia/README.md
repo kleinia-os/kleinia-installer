@@ -9,7 +9,7 @@ desktop entries. The copies in `runtime/` and `images.json` here are reference
 snapshots of that config — the assembly repo is the source of truth.
 
 ## Status
-- [x] Builds on Fedora 44 toolchain (Rust/Helium via the Terra repo)
+- [x] Builds on Fedora 44 toolchain (Rust and libadwaita from the Fedora repos)
 - [x] Installs Kleinia bootc image (offline embedded payload)
 - [x] End-to-end verified: partition → deploy → GRUB → first boot (2026-10)
 - [x] ISO integration replaces Calamares (kleinia repo N4)

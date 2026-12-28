@@ -1,6 +1,5 @@
 #![allow(clippy::str_to_string)]
 use crate::prelude::*;
-use crate::state::ApplicationState;
 use libreadymade::consts::repart_dir;
 use serde::{Deserialize, Serialize};
 use serde_valid::{Validate, toml::FromTomlStr};
@@ -47,14 +46,8 @@ pub struct Install {
 #[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct Distro {
     pub name: String,
-    #[serde(default = "_default_icon")]
-    pub icon: String,
     #[serde(default)]
     pub bios_support: bool,
-}
-
-fn _default_icon() -> String {
-    "fedora-logo-icon".into()
 }
 
 #[derive(Deserialize, Serialize, Validate, Default, Debug, Clone, PartialEq, Eq)]
@@ -64,16 +57,26 @@ pub struct ReadymadeConfig {
     pub distro: Distro,
     pub install: Install,
     pub postinstall: Vec<Module>,
-    #[serde(rename = "bento")]
-    pub bentos: [Bento; 3],
 }
 
-#[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
-pub struct Bento {
-    pub title: String,
-    pub desc: String,
-    pub link: String,
-    pub icon: String,
+impl Distro {
+    /// The name without a trailing codename in parentheses: `Kleinia 0.1 (Aloe)` is `Kleinia 0.1`.
+    pub fn title(&self) -> &str {
+        self.name
+            .strip_suffix(')')
+            .and_then(|name| name.rsplit_once(" ("))
+            .map_or(&self.name, |(title, _)| title)
+    }
+
+    /// The title without a trailing version: `Kleinia 0.1 (Aloe)` is `Kleinia`.
+    pub fn short_name(&self) -> String {
+        let title = self.title();
+        title
+            .rsplit_once(' ')
+            .filter(|(_, version)| version.starts_with(|c: char| c.is_ascii_digit()))
+            .map_or(title, |(name, _)| name)
+            .to_owned()
+    }
 }
 
 impl ReadymadeConfig {
@@ -126,15 +129,32 @@ pub fn get_cfg() -> Result<ReadymadeConfig> {
     Ok(ReadymadeConfig::from_toml_str(&toml)?)
 }
 
-impl From<&ReadymadeConfig> for ApplicationState {
-    fn from(_value: &crate::cfg::ReadymadeConfig) -> Self {
-        Self::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distro_names_are_shortened() {
+        let names = |name: &str| {
+            let distro = Distro {
+                name: name.to_owned(),
+                ..Distro::default()
+            };
+            (distro.title().to_owned(), distro.short_name())
+        };
+        assert_eq!(
+            names("Kleinia 0.1 (Aloe)"),
+            ("Kleinia 0.1".to_owned(), "Kleinia".to_owned())
+        );
+        assert_eq!(
+            names("Ultramarine Linux"),
+            (
+                "Ultramarine Linux".to_owned(),
+                "Ultramarine Linux".to_owned()
+            )
+        );
+    }
+
     #[test]
     fn test_cfg() {
         assert_eq!(
@@ -146,24 +166,6 @@ mod tests {
                 [install]
                 allowed_installtypes = ["chromebookinstall"]
                 copy_mode = "bootc"
-
-                [[bento]]
-                title = "bento1"
-                desc = "bento1-desc"
-                link = "https://wiki.ultramarine-linux.org/en/welcome/"
-                icon = "explore-symbolic"
-
-                [[bento]]
-                title = "bento2"
-                desc = "bento2-desc"
-                link = "https://wiki.ultramarine-linux.org/en/community/community/"
-                icon = "chat-symbolic"
-
-                [[bento]]
-                title = "bento3"
-                desc = "bento3-desc"
-                link = "https://wiki.ultramarine-linux.org/en/contributing/contributorguide/"
-                icon = "applications-development-symbolic"
 
                 [[postinstall]]
                 module = "GRUB2"
@@ -189,7 +191,6 @@ mod tests {
                 no_langpage: false,
                 distro: Distro {
                     name: "Ultramarine Linux".into(),
-                    icon: "fedora-logo-icon".into(),
                     bios_support: false,
                 },
                 install: Install {
@@ -209,29 +210,6 @@ mod tests {
                     libreadymade::backend::postinstall::prepare_fedora::PrepareFedora.into(),
                     libreadymade::backend::postinstall::selinux::SELinux.into(),
                 ],
-                bentos: [
-                    Bento {
-                        title: "bento1".into(),
-                        desc: "bento1-desc".into(),
-                        link: "https://wiki.ultramarine-linux.org/en/welcome/".to_owned(),
-                        icon: "explore-symbolic".into()
-                    },
-                    Bento {
-                        title: "bento2".into(),
-                        desc: "bento2-desc".into(),
-                        link: "https://wiki.ultramarine-linux.org/en/community/community/"
-                            .to_owned(),
-                        icon: "chat-symbolic".into()
-                    },
-                    Bento {
-                        title: "bento3".into(),
-                        desc: "bento3-desc".into(),
-                        link:
-                            "https://wiki.ultramarine-linux.org/en/contributing/contributorguide/"
-                                .to_owned(),
-                        icon: "applications-development-symbolic".into(),
-                    },
-                ]
             },
         );
     }

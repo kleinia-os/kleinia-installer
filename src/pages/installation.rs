@@ -1,323 +1,189 @@
-use crate::prelude::*;
-use crate::{APPLICATION_STATE, NavigationAction, state};
-use color_eyre::Result;
-use l10n::BENTO_LOADER as L;
-use libreadymade::playbook::{Playbook, PlaybookProgress};
-use relm4::{Component, ComponentParts, ComponentSender};
-use std::time::Duration;
+use crate::{
+    brand::BrandView,
+    prelude::*,
+    step::Ticker,
+    system::{self, InstallEvent, InstallFailure, InstallRequest},
+};
+use libreadymade::playbook::{Phase, PlaybookProgress};
+use std::time::{Duration, Instant};
 
-mod l10n {
-    use const_format::formatcp;
-    use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
-    use i18n_embed::{FileSystemAssets, LanguageLoader as _, unic_langid::LanguageIdentifier};
-    use itertools::Itertools;
-    use std::str::FromStr;
-    use std::sync::{Arc, LazyLock};
+const PULSE_INTERVAL: Duration = Duration::from_millis(400);
 
-    /// NOTE: This is sed-ed by the install.sh script!
-    #[cfg(not(debug_assertions))]
-    const BENTO_ASSETS_PATH: &str = "/usr/share/readymade/bento/";
-
-    #[cfg(debug_assertions)]
-    const BENTO_ASSETS_PATH: &str = "";
-
-    type B = Box<dyn i18n_embed::I18nAssets + Send + Sync>;
-
-    static BENTO_ASSETS: LazyLock<Arc<B>> = LazyLock::new(|| {
-        Arc::new(
-            FileSystemAssets::try_new(formatcp!("{BENTO_ASSETS_PATH}po/"))
-                .inspect_err(|e| tracing::error!(?e, "Cannot load assets in {BENTO_ASSETS_PATH}"))
-                .inspect_err(|_| tracing::warn!("Falling back to global compile-time assets"))
-                .map_or_else(
-                    |_| Box::new(crate::Localizations) as B,
-                    |a| Box::new(a) as B,
-                ),
-        )
-    });
-
-    static BENTO_AVAILABLE_LANGS: LazyLock<Vec<LanguageIdentifier>> = LazyLock::new(|| {
-        fluent_language_loader!()
-            .available_languages(&***BENTO_ASSETS)
-            .unwrap()
-    });
-
-    // WARN: this is written under the assumption that the language is not changed.
-    // This assumption is true as long as Readymade doesn't handle the language selections.
-    pub(super) static BENTO_LOADER: LazyLock<FluentLanguageLoader> = LazyLock::new(|| {
-        let loader = fluent_language_loader!();
-        let mut langs = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE", "LANGUAGES"]
-            .into_iter()
-            .flat_map(|env| {
-                std::env::var(env).ok().into_iter().flat_map(|locales| {
-                    locales
-                        .split(':')
-                        .filter_map(|locale| LanguageIdentifier::from_str(locale).ok())
-                        .collect_vec()
-                })
-            })
-            .flat_map(|li| crate::LOCALE_SOLVER.solve_locale(li))
-            .filter(|li| BENTO_AVAILABLE_LANGS.contains(li))
-            .collect_vec();
-        if langs.is_empty() {
-            langs = vec![loader.fallback_language().clone()];
-        }
-        loader.load_languages(&***BENTO_ASSETS, &langs).unwrap();
-        loader
-    });
-}
-
-#[relm4::widget_template(pub)]
-impl WidgetTemplate for BentoCard {
-    view! {
-        gtk::Button {
-            set_vexpand: true,
-            set_hexpand: true,
-            add_css_class: "installation-bento-card",
-
-            gtk::Box {
-                set_spacing: 4,
-                set_halign: gtk::Align::Fill,
-                set_valign: gtk::Align::End,
-                set_vexpand: true,
-
-                add_css_class: "content-block",
-                inline_css: "border-top-left-radius: 0px; border-top-right-radius: 0px;",
-
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 16,
-                    set_hexpand: true,
-                    set_halign: gtk::Align::Start,
-
-                    #[name = "icon"]
-                    gtk::Image {
-                        set_halign: gtk::Align::Start,
-                        set_icon_name: Some("dialog-question-symbolic"),
-                        inline_css: "-gtk-icon-size: 28px",
-                    },
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        #[name = "title"]
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            inline_css: "font-weight: 600; font-size: 16px"
-                        },
-                        #[name = "description"]
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            inline_css: "font-weight: normal; font-size: 14px"
-                        }
-                    }
-                },
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default)]
 pub struct InstallationPage {
-    progress_bar: gtk::ProgressBar,
+    /// The phases that will run, in order. Empty until the playbook has been built.
+    plan: Vec<Phase>,
+    current: Option<Phase>,
+    /// What the current phase is doing, if the backend says so.
+    detail: Option<String>,
+    started: Instant,
+    phases: gtk::Box,
+    progress: gtk::ProgressBar,
+    /// Runs while the installation does.
+    ticker: Option<Ticker>,
 }
 
 #[derive(Debug)]
 pub enum InstallationPageMsg {
-    Open(String),
-    StartInstallation(Playbook),
-    #[doc(hidden)]
-    Progress(PlaybookProgress),
-    Update,
-    #[doc(hidden)]
-    Throb,
-}
-
-#[derive(Debug)]
-pub enum InstallationPageCommandMsg {
-    FinishInstallation(Result<()>),
-    None,
-}
-
-#[derive(Debug)]
-pub enum InstallationPageOutput {
-    Navigate(NavigationAction),
-    SendErr(String),
+    Start(Box<InstallRequest>),
+    Event(InstallEvent),
+    Tick,
 }
 
 #[relm4::component(pub)]
 impl Component for InstallationPage {
     type Init = ();
     type Input = InstallationPageMsg;
-    type Output = InstallationPageOutput;
-    type CommandOutput = InstallationPageCommandMsg;
+    type Output = AppMsg;
+    type CommandOutput = Result<(), InstallFailure>;
 
     view! {
-        libhelium::ViewMono {
-            // no close btn
-            set_show_right_title_buttons: false,
+        adw::NavigationPage {
+            set_tag: Some(Page::Installation.tag()),
+            #[watch]
+            set_title: &t!("page-installation"),
+            set_can_pop: false,
+
+            #[name = "brand"]
             #[wrap(Some)]
-            set_title = &gtk::Label {
-                #[watch]
-                set_label: &t!("page-installation"),
-                set_css_classes: &["view-title"]
-            },
-            set_vexpand: true,
-
-            append = &gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 16,
-
-                gtk::Grid {
-                    set_vexpand: true,
-                    set_hexpand: true,
-                    set_row_spacing: 8,
-                    set_column_spacing: 8,
-
-                    #[template]
-                    attach[0, 0, 1, 4] = &BentoCard {
-                        connect_clicked => InstallationPageMsg::Open(crate::CONFIG.read().bentos[0].link.clone()),
-                        add_css_class: "welcome-card",
-
-                        #[template_child]
-                        icon {
-                            set_icon_name: Some(&crate::CONFIG.read().bentos[0].icon),
-                        },
-                        #[template_child]
-                        title {
-                            set_label: &L.get_args(&crate::CONFIG.read().bentos[0].title, [("distro", &crate::CONFIG.read().distro.name)].into()),
-                        },
-                        #[template_child]
-                        description {
-                            set_label: &L.get(&crate::CONFIG.read().bentos[0].desc),
-                        }
-                    },
-                    #[template]
-                    attach[1, 0, 1, 2] = &BentoCard {
-                        connect_clicked => InstallationPageMsg::Open(crate::CONFIG.read().bentos[1].link.clone()),
-                        add_css_class: "help-card",
-
-                        #[template_child]
-                        icon {
-                            set_icon_name: Some(&crate::CONFIG.read().bentos[1].icon),
-                        },
-                        #[template_child]
-                        title {
-                            set_label: &L.get_args(&crate::CONFIG.read().bentos[1].title, [("distro", &crate::CONFIG.read().distro.name)].into()),
-                        },
-                        #[template_child]
-                        description {
-                            set_label: &L.get(&crate::CONFIG.read().bentos[1].desc),
-                        }
-                    },
-                    #[template]
-                    attach[1, 2, 1, 2] = &BentoCard {
-                        connect_clicked => InstallationPageMsg::Open(crate::CONFIG.read().bentos[2].link.clone()),
-                        add_css_class: "contribute-card",
-
-                        #[template_child]
-                        icon {
-                            set_icon_name: Some(&crate::CONFIG.read().bentos[2].icon),
-                        },
-                        #[template_child]
-                        title {
-                            set_label: &L.get_args(&crate::CONFIG.read().bentos[2].title, [("distro", &crate::CONFIG.read().distro.name)].into()),
-                        },
-                        #[template_child]
-                        description {
-                            set_label: &L.get(&crate::CONFIG.read().bentos[2].desc),
-                        }
-                    },
-                    // #[template]
-                    // attach[1, 3, 1, 1] = &BentoCard {
-                    //     connect_clicked => InstallationPageMsg::Open("https://github.com/sponsors/FyraLabs".to_string()),
-                    //     add_css_class: "sponsor-card",
-
-                    //     #[template_child]
-                    //     icon {
-                    //         set_icon_name: Some("power-profile-power-saver-symbolic"),
-                    //     },
-                    //     #[template_child]
-                    //     title {
-                    //         set_label: &gettext("Sponsor Fyra Labs"),
-                    //     },
-                    //     #[template_child]
-                    //     description {
-                    //         set_label: &gettext("Sponsorships help us ship better software, faster."),
-                    //     }
-                    // },
+            #[template]
+            set_child = &BrandView {
+                #[template_child]
+                header {
+                    // the window can't be closed now
+                    set_show_start_title_buttons: false,
+                    set_show_end_title_buttons: false,
                 },
+                #[template_child]
+                title {
+                    #[watch]
+                    set_label: &t!("page-installation-title"),
+                },
+                #[template_child]
+                body {
+                    #[watch]
+                    set_label: &t!("page-installation-desc"),
+                },
+                #[template_child]
+                content {
+                    #[local_ref]
+                    phases -> gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 9,
+                        set_margin_bottom: 24,
+                    },
+                    adw::Clamp {
+                        set_maximum_size: 460,
+                        set_tightening_threshold: 460,
+                        set_halign: gtk::Align::Start,
 
-                #[local_ref]
-                progress_bar -> gtk::ProgressBar {
-                    set_show_text: true
-                }
-            }
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
+                            set_width_request: 460,
+
+                            #[local_ref]
+                            progress -> gtk::ProgressBar {
+                                set_pulse_step: 0.12,
+                                #[watch]
+                                update_property: &[gtk::accessible::Property::Label(&t!("page-installation-title"))],
+                            },
+                            gtk::Box {
+                                set_spacing: 12,
+
+                                gtk::Label {
+                                    add_css_class: "brand-caption",
+                                    set_hexpand: true,
+                                    set_xalign: 0.0,
+                                    set_ellipsize: gtk::pango::EllipsizeMode::End,
+                                    #[watch]
+                                    set_label: &model.caption(),
+                                },
+                                gtk::Label {
+                                    add_css_class: "brand-caption",
+                                    add_css_class: "numeric",
+                                    #[watch]
+                                    set_label: &t!(
+                                        "page-installation-elapsed",
+                                        time = format_elapsed(model.started.elapsed())
+                                    ),
+                                },
+                            },
+                        },
+                    },
+                },
+            },
         }
     }
 
     fn init(
-        _init: Self::Init, // TODO: use selection state saved in root
+        (): Self::Init,
         root: Self::Root,
-        sender: ComponentSender<Self>,
+        _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let model = Self::default();
-        let progress_bar = &model.progress_bar;
-        progress_bar.set_text(Some(&t!("page-installation-progress")));
-
+        let model = Self {
+            plan: vec![],
+            current: None,
+            detail: None,
+            started: Instant::now(),
+            phases: gtk::Box::default(),
+            progress: gtk::ProgressBar::new(),
+            ticker: None,
+        };
+        let (phases, progress) = (&model.phases, &model.progress);
         let widgets = view_output!();
-
-        APPLICATION_STATE.subscribe(sender.input_sender(), |_| InstallationPageMsg::Update);
-
-        gtk::glib::timeout_add(Duration::from_secs(1), move || {
-            sender.input(InstallationPageMsg::Throb);
-            gtk::glib::ControlFlow::Continue
-        }); // TODO: cleanup
-
+        let mark = widgets.brand.mark.clone();
+        root.connect_shown(move |_| mark.drift());
         ComponentParts { model, widgets }
     }
 
-    #[tracing::instrument]
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
-            InstallationPageMsg::Open(uri) => gtk::UriLauncher::new(&uri).launch(
-                root.toplevel_window().as_ref(),
-                gtk::gio::Cancellable::NONE,
-                |_| {},
-            ),
-            InstallationPageMsg::StartInstallation(playbook) => {
-                let sender2 = sender.clone();
-                let (s, r) = relm4::channel();
-                sender.oneshot_command(async move {
-                    r.forward(
-                        sender2.input_sender().clone(),
-                        InstallationPageMsg::Progress,
-                    )
-                    .await;
-                    InstallationPageCommandMsg::None
-                });
-
+            InstallationPageMsg::Start(request) => {
+                self.plan = vec![];
+                self.current = None;
+                self.detail = None;
+                self.started = Instant::now();
+                self.show_phases();
+                // without animations, the spinner alone shows that something is going on
+                self.progress.set_visible(adw::is_animations_enabled(root));
+                self.ticker = Some(Ticker::new(PULSE_INTERVAL, sender.input_sender(), || {
+                    InstallationPageMsg::Tick
+                }));
+                let input = sender.input_sender().clone();
                 sender.spawn_oneshot_command(move || {
-                    tracing::debug!(?playbook, "Starting installation...");
-                    InstallationPageCommandMsg::FinishInstallation(state::install_using_subprocess(
-                        &playbook,
-                        move |msg| s.emit(msg),
-                    ))
+                    system::install(&request, move |event| {
+                        input.emit(InstallationPageMsg::Event(event));
+                    })
                 });
             }
-            InstallationPageMsg::Progress(progress) => match progress {
-                PlaybookProgress::Stage(status) | PlaybookProgress::StageProgress(status) => {
-                    self.progress_bar.set_text(Some(&status));
+            InstallationPageMsg::Tick => self.progress.pulse(),
+            InstallationPageMsg::Event(InstallEvent::Plan(plan)) => {
+                self.plan = plan;
+                self.show_phases();
+            }
+            InstallationPageMsg::Event(InstallEvent::Progress(progress)) => match progress {
+                PlaybookProgress::Phase(phase) => {
+                    self.current = Some(phase);
+                    self.detail = None;
+                    self.show_phases();
+                    root.announce(
+                        &self.phase_name(phase),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
+                PlaybookProgress::Stage(stage) | PlaybookProgress::StageProgress(stage) => {
+                    self.detail = Some(translate_stage(stage));
                 }
                 PlaybookProgress::PostModule(module, index, total) => {
-                    self.progress_bar.set_text(Some(&format!(
-                        "Post-install {} / {}: {}",
-                        index + 1,
-                        total,
-                        module
-                    )));
+                    let index = index.saturating_add(1);
+                    self.detail = Some(t!(
+                        "page-installation-module",
+                        module = module,
+                        index = index,
+                        total = total
+                    ));
                 }
             },
-            InstallationPageMsg::Update => {}
-            InstallationPageMsg::Throb => self.progress_bar.pulse(),
         }
     }
 
@@ -327,26 +193,111 @@ impl Component for InstallationPage {
         sender: ComponentSender<Self>,
         _: &Self::Root,
     ) {
-        match message {
-            InstallationPageCommandMsg::FinishInstallation(res) => {
-                if let Err(e) = res {
-                    sender
-                        .output(InstallationPageOutput::SendErr(format!("{e:?}")))
-                        .unwrap();
-                    sender
-                        .output(InstallationPageOutput::Navigate(NavigationAction::GoTo(
-                            crate::Page::Failure,
-                        )))
-                        .unwrap();
-                } else {
-                    sender
-                        .output(InstallationPageOutput::Navigate(NavigationAction::GoTo(
-                            crate::Page::Completed,
-                        )))
-                        .unwrap();
-                }
-            }
-            InstallationPageCommandMsg::None => {}
+        self.ticker = None;
+        if let Err(failure) = &message {
+            tracing::error!(?failure.point, "The installation failed: {}", failure.report);
         }
+        sender.output(AppMsg::InstallationEnded(message)).unwrap();
+    }
+}
+
+impl InstallationPage {
+    fn caption(&self) -> String {
+        self.detail.clone().unwrap_or_else(|| match self.current {
+            None | Some(Phase::Disk | Phase::Files) => t!("page-installation-hint"),
+            Some(Phase::System | Phase::Cleanup) => String::new(),
+        })
+    }
+
+    fn phase_name(&self, phase: Phase) -> String {
+        match phase {
+            Phase::Disk if self.plan.contains(&Phase::Files) => t!("phase-disk"),
+            Phase::Disk => t!("phase-disk-and-files"),
+            Phase::Files => t!("phase-files"),
+            Phase::System => t!("phase-system"),
+            Phase::Cleanup => t!("phase-cleanup"),
+        }
+    }
+
+    fn show_phases(&self) {
+        while let Some(child) = self.phases.first_child() {
+            self.phases.remove(&child);
+        }
+        let current =
+            (self.current).and_then(|current| self.plan.iter().position(|&phase| phase == current));
+        for (index, &phase) in self.plan.iter().enumerate() {
+            let (class, state, indicator) = match current {
+                Some(current) if index < current => (
+                    "done",
+                    t!("phase-state-done"),
+                    gtk::Image::from_icon_name("object-select-symbolic").upcast::<gtk::Widget>(),
+                ),
+                Some(current) if index == current => (
+                    "active",
+                    t!("phase-state-active"),
+                    adw::Spinner::builder()
+                        .width_request(16)
+                        .height_request(16)
+                        .build()
+                        .upcast(),
+                ),
+                _ => (
+                    "waiting",
+                    t!("phase-state-waiting"),
+                    gtk::Image::builder()
+                        .css_classes(["waiting"])
+                        .pixel_size(11)
+                        .valign(gtk::Align::Center)
+                        .build()
+                        .upcast(),
+                ),
+            };
+            indicator.update_property(&[gtk::accessible::Property::Label(&state)]);
+            let row = gtk::Box::builder()
+                .css_classes(["phase", class])
+                .spacing(12)
+                .build();
+            row.append(&indicator);
+            row.append(&gtk::Label::new(Some(&self.phase_name(phase))));
+            self.phases.append(&row);
+        }
+    }
+}
+
+/// The backend reports its stages in English. Stages without a translation are shown as they are.
+fn translate_stage(stage: String) -> String {
+    match stage.as_str() {
+        "Extracting files" => t!("stage-extracting"),
+        "Copying files" => t!("stage-copying"),
+        "Regenerating initramfs" => t!("stage-initramfs"),
+        "Generating system grub defaults" => t!("stage-grub"),
+        "Generating stage 1 grub.cfg in ESP..." => t!("stage-grub1"),
+        "Generating stage 2 grub.cfg in /boot/grub2/grub.cfg..." => t!("stage-grub2"),
+        "Installing BIOS Grub2" => t!("stage-biosgrub"),
+        "Reinstalling kernels" => t!("stage-kernel"),
+        "Setting SELinux labels" => t!("stage-selinux"),
+        _ => stage,
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_time_is_readable() {
+        assert_eq!(format_elapsed(Duration::from_secs(5)), "0:05");
+        assert_eq!(format_elapsed(Duration::from_secs(754)), "12:34");
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "1:01:01");
     }
 }

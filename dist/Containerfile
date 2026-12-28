@@ -5,14 +5,12 @@
 #   artifacts             FROM scratch carrying /rpms/*.rpm — the artifact
 #                         consumed by the kleinia assembly repo (artifacts.yml)
 #
-# The builder mirrors upstream CI (ghcr.io/terrapkg/builder:f44): it carries
-# the Terra repo, from which libhelium — the one dependency missing from
-# Fedora — is installed.
+# Everything the build needs comes from the Fedora repositories.
 
 ARG FEDORA_VERSION=44
-FROM ghcr.io/terrapkg/builder:f${FEDORA_VERSION} AS builder
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS builder
 RUN dnf -y install rust cargo clang-devel gcc mold cmake openssl-devel \
-      gtk4-devel gnome-desktop4-devel libhelium-devel libacl-devel cryptsetup \
+      gtk4-devel gnome-desktop4-devel libadwaita-devel libacl-devel cryptsetup \
       curl tar git glibc-all-langpacks \
  && dnf clean all
 ARG JUST_VERSION=1.59.0
@@ -28,7 +26,7 @@ COPY . .
 RUN just build && just test && just package
 
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS runtime
-RUN dnf -y install cryptsetup systemd-repart polkit && dnf clean all
+RUN dnf -y install cryptsetup systemd-repart polkit libadwaita udisks2 && dnf clean all
 COPY --from=builder /src/build-out/*.rpm /tmp/
 RUN rpm -Uvh /tmp/*.rpm && rm -f /tmp/*.rpm
 ENTRYPOINT ["/usr/bin/readymade"]

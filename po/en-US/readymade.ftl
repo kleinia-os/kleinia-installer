@@ -1,112 +1,188 @@
-prev = Previous
-next = Next
+next = Continue
 
-unknown-os = Unknown OS
+# Window
+window-title = Install { $distro }
+quit-title = Quit the installer?
+quit-body = Nothing on your disks has been erased. You can open the installer again from the desktop.
+quit-stay = Keep Installing
+quit-leave = Quit Installer
+quit-busy-title = The installer can’t quit now
+quit-busy-body = The system is being written to the disk. If it is interrupted, this computer may not start.
+quit-busy-ok = Got It
 
-parttype-root = Filesystem root ({$path})
-parttype-extendedboot = Extended Boot Loader Partition ({$path})
-parttype-esp = EFI System Partition ({$path})
-parttype-home = User data ({$path})
-parttype-var = Variable data ({$path})
-parttype-other = Custom partitioning mountpoint
-
-
-page-welcome = Welcome to {$distro}
-page-welcome-desc = You may try {$distro} or start the installation now.
-page-welcome-try = Try
-page-welcome-install = Install
-
-page-failure = Installation Failure
-page-failure-close = Close
-page-failure-bug = Report a bug
-
+# Language
 page-language = Language
-page-language-search-lang = Search Language/Locale…
-page-language-next = Next
+page-language-greeting = Welcome
+page-language-search-lang = Search languages
+page-language-none = No matching language
 
-page-completed = Complete
-page-completed-desc = Installation complete. You may reboot now and enjoy your fresh system.
-page-completed-close = Close
-page-completed-reboot = Reboot
+# Welcome
+page-welcome = Welcome
+page-welcome-desc = Install it on this computer, or try it first. Trying it changes nothing on your disks.
+page-welcome-try = Try It First
+page-welcome-install = Install { $distro }
 
-page-destination = Destination
-page-destination-scanning = Scanning Disks
-page-destination-wait = Waiting for os-prober…
-page-destination-no-disk = No Disks Found
-page-destination-no-disk-desc = There are no disks suitable for installation.
+# Disk
+page-destination = Disk
+page-destination-title = Where should it be installed?
+page-destination-subtitle = Everything on the selected disk will be erased
+page-destination-subtitle-custom = Choose the disk that holds the partitions you want to use
+page-destination-scanning = Looking for disks…
+page-destination-no-disk = No disks found
+page-destination-no-disk-desc = Check that the disk is connected. Some computers need the storage mode set to AHCI in the firmware settings first.
+page-destination-scan-failed = Couldn’t look for disks
+page-destination-rescan = Search Again
+disk-has-os = Existing system: { $os }
+disk-no-os = No other system found
+disk-mounted-at = In use, mounted at { $mountpoint }
+disk-open = In use by another app
 
-page-installdual = Dual Boot
-page-installdual-otheros = Other OS
+# A disk that cannot be installed to right now
+problem-title = { $disk } is in use
+problem-mounted = Unmount it to continue. Its files are not affected.
+problem-mounted-at = It is mounted at { $mountpoint }. Unmount it to continue. Its files are not affected.
+problem-open = Close these apps to continue: { $processes }
+problem-check-failed = Couldn’t check whether { $disk } is in use
+problem-unmount = Unmount
+problem-unmounted = Unmounted { $disk }
+problem-unmount-failed = Couldn’t unmount { $disk }
 
-page-confirmation = Confirmation
-page-confirmation-problem-device-mounted = {$dev} is mounted on {$mountpoint}. Unmount it to proceed.
-page-confirmation-problem-devblkopen = The block-device <tt>{$dev}</tt> is in use by the following processes:
-    <tt>{$pids}</tt>
-    These processes must be closed before the installer can proceed. 
-
-dialog-confirm-warn-efipartfound-title = EFI Partition Detected
-dialog-confirm-warn-efipartfound-desc = If you are installing alongside another system, please ensure its EFI partition does not exist on the destination disk.
-    The selected destination disk contains an EFI partition which will be erased and reformatted during the installation, causing the systems registered in it unbootable. This action is irreversible.
-
-page-installation = Installation
-page-installation-welcome-desc = Get to know your new operating system.
-page-installation-help = Need help?
-page-installation-help-desc = Ask in one of our chats!
-page-installation-contrib = Contribute to {$distro}
-page-installation-contrib-desc = Learn how to contribute your time, money, or hardware.
-page-installation-progress = Installing base system...
-
-page-installcustom = Custom Installation
-page-installcustom-title = Partitions and Mountpoints
-page-installcustom-desc = { $num } { $num ->
-    [one] definition
-    *[other] definitions
-}
-page-installcustom-tool = Open partitioning tool
-page-installcustom-add = Add a new definition/row
-
+# Installation type
 page-installationtype = Installation Type
-page-installationtype-entire = Entire Disk
-page-installationtype-tpm = Enable TPM
-page-installationtype-encrypt = Enable disk encryption
+page-installationtype-title = How should it be installed?
+page-installationtype-entire = Use the entire disk
+page-installationtype-entire-desc = Erase the disk and set everything up automatically
 page-installationtype-chromebook = Chromebook
-page-installationtype-dual = Dual Boot
-page-installationtype-custom = Custom
+page-installationtype-chromebook-desc = Erase the disk and add the boot loader Chromebooks need
+page-installationtype-custom = Custom partitions
+page-installationtype-custom-desc = Choose which existing partitions to use
+page-installationtype-dual = Install alongside another system
+page-installationtype-dual-desc = Not available yet
 
-dialog-installtype-encrypt = Disk Encryption
-dialog-installtype-encrypt-desc = Please set the disk encryption password.
-    If you lose the password, your data will not be recoverable.
-dialog-installtype-password = Password
-dialog-installtype-repeat = Repeat Password
-dialog-installtype-cancel = Cancel
-dialog-installtype-confirm = Confirm
-
-installtype-edit-mp = Edit mountpoint
-installtype-rm-mp = Remove mountpoint
-
+# Custom partitions
+page-installcustom = Custom Partitions
+page-installcustom-title = Which partitions should be used?
+page-installcustom-subtitle = The partitions are used as they are and will not be formatted
+page-installcustom-tool = Open Partitioning Tool…
+page-installcustom-tool-title = Partitioning Tools
+page-installcustom-tool-none = No partitioning tool is installed
+page-installcustom-tool-failed = Couldn’t open { $tool }
+page-installcustom-add = Add Partition…
+page-installcustom-need-root = Add a partition mounted at / to continue
+installtype-edit-mp = Edit
+installtype-rm-mp = Remove
+dialog-mp-title = Partition
 dialog-mp-part = Partition
-dialog-mp-at = Mount at
+dialog-mp-at = Use as
+dialog-mp-path = Mount point
 dialog-mp-opts = Mount options
+dialog-mp-save = Save
+dialog-mp-no-parts = No partitions found
+dialog-mp-parts-failed = Couldn’t read the partitions
+parttype-root = System ({ $path })
+parttype-extendedboot = Boot loader ({ $path })
+parttype-esp = EFI system partition ({ $path })
+parttype-home = Personal files ({ $path })
+parttype-var = Variable data ({ $path })
+parttype-other = Other mount point
 
-installtype-parttool = Select your partitioning tool
+# Encryption
+page-encryption = Encryption
+page-encryption-title = Encrypt the disk?
+page-encryption-subtitle = If the computer is lost, nobody else can read what is on it
+page-encryption-switch = Encrypt disk
+page-encryption-switch-desc = It has to be unlocked every time the computer starts
+page-encryption-tpm = Unlock automatically on this computer
+page-encryption-tpm-desc = Uses the TPM security chip, so the password is rarely needed
+page-encryption-password = Encryption password
+page-encryption-repeat = Enter it again
+page-encryption-strength = Password strength
+page-encryption-hint-empty = At least 8 characters
+page-encryption-hint-short = { $missing ->
+    [one] 1 more character needed
+   *[other] { $missing } more characters needed
+}
+page-encryption-hint-mismatch = The passwords don’t match
+page-encryption-hint-repeat = Enter the same password again
+page-encryption-hint-fair = Good enough. A longer one is safer
+page-encryption-hint-strong = Strong password
+page-encryption-warning = Keep the password safe. If you forget it, nobody can recover the disk.
+
+# Confirmation
+page-confirmation = Confirm
+page-confirmation-title = Erase { $disk } and install?
+page-confirmation-title-custom = Install to the selected partitions?
+page-confirmation-os-title = { $os } and its files will be permanently deleted
+page-confirmation-os-body = This can’t be undone. Make sure important files are backed up to another disk.
+page-confirmation-erase-note = Everything on the disk will be permanently deleted. This can’t be undone.
+page-confirmation-custom-note = Existing files on these partitions may be overwritten. This can’t be undone.
+page-confirmation-system = System
+page-confirmation-disk = Disk
+page-confirmation-type = Installation type
+page-confirmation-partitions = Partitions
+page-confirmation-encryption = Disk encryption
+page-confirmation-encryption-off = Off
+page-confirmation-encryption-tpm = On, unlocks automatically
+page-confirmation-encryption-password = On, password at startup
+page-confirmation-erase = Erase and Install
+page-confirmation-install = Install
+
+dialog-confirm-warn-efipartfound-title = Erase the EFI partition too?
+dialog-confirm-warn-efipartfound-desc = { $disk } contains an EFI partition. Systems on other disks may rely on it to start, and they will no longer start once it is erased. This can’t be undone.
+dialog-confirm-warn-efipartfound-cancel = Go Back
+dialog-confirm-warn-efipartfound-confirm = Erase and Install
+
+# Installation
+page-installation = Installing
+page-installation-title = Installing
+page-installation-desc = You can leave it for a while, but don’t turn off or unplug the computer.
+page-installation-hint = Writing the system usually takes the longest
+page-installation-module = Running { $module } ({ $index } of { $total })
+page-installation-elapsed = { $time } elapsed
+phase-disk = Prepare the disk
+phase-disk-and-files = Prepare the disk and write the system
+phase-files = Write the system
+phase-system = Configure the system
+phase-cleanup = Finish up
+phase-state-done = Done
+phase-state-active = In progress
+phase-state-waiting = Waiting
 
 stage-extracting = Extracting files
 stage-copying = Copying files
-stage-mkpart = Creating partitions and copying files
-stage-initramfs = Regenerating initramfs
-stage-grub = Generating system grub defaults
-stage-grub1 = Generating stage 1 grub.cfg in ESP...
-stage-grub2 = Generating stage 2 grub.cfg in /boot/grub2/grub.cfg...
-stage-biosgrub = Installing BIOS Grub2
-stage-kernel = Reinstalling kernels
+stage-initramfs = Regenerating the initramfs
+stage-grub = Generating the boot loader defaults
+stage-grub1 = Writing the boot loader configuration to the EFI partition
+stage-grub2 = Writing the boot loader configuration
+stage-biosgrub = Installing the BIOS boot loader
+stage-kernel = Reinstalling the kernel
 stage-selinux = Setting SELinux labels
 
-err-no-bios = Cannot detect /sys/firmware/efi, and the distribution disabled BIOS support.
+# Completed
+page-completed = Installed
+page-completed-title = Installation complete
+page-completed-desc = Restart to start using it. Remove the installation USB drive when the screen goes black.
+page-completed-close = Stay in the Trial Desktop
+page-completed-reboot = Restart
+page-completed-reboot-failed = Couldn’t restart. Restart from the system menu instead.
 
-# Kleinia bento cards (distro/kleinia)
-kleinia-bento-welcome = Welcome to Kleinia
-kleinia-bento-welcome-desc = Agent for OS, OS for Agent
-kleinia-bento-docs = First steps
-kleinia-bento-docs-desc = What to do after the first boot
-kleinia-bento-discord = Join us on Discord
-kleinia-bento-discord-desc = Ask questions and share feedback
+# Failure
+page-failure = Installation Failed
+page-failure-title = The installation didn’t finish
+page-failure-not-started = The installation had not started, and the disk was not changed.
+page-failure-disk = Something went wrong while preparing the disk. Its contents may already be erased.
+page-failure-files = Something went wrong while writing the system. The disk has been erased and can’t start a system until you install again.
+page-failure-system = Something went wrong while configuring the system. The disk has been erased and can’t start a system until you install again.
+page-failure-custom = Something went wrong during the installation. Files on the selected partitions may have changed.
+page-failure-unknown = Something went wrong during the installation. The contents of the disk may already be erased.
+page-failure-details = Error details
+page-failure-save-log = Save Log
+page-failure-log-saved = Saved to { $path }
+page-failure-log-failed = Couldn’t save the log
+page-failure-retry = Install Again
+
+# Unsupported computer
+page-unsupported = Can’t Install
+page-unsupported-title = { $distro } can’t be installed on this computer
+err-no-bios = This computer started in legacy BIOS mode, and { $distro } needs UEFI. Switch to UEFI in the firmware settings, then open the installer again.
+page-unsupported-quit = Quit Installer

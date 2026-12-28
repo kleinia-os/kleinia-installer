@@ -1,25 +1,31 @@
 #![warn(rust_2018_idioms)]
+mod app;
+mod brand;
+#[cfg_attr(feature = "demo", allow(dead_code))]
 mod cfg;
 mod pages;
 mod prelude;
 mod state;
+mod step;
+mod system;
 
 use parking_lot::RwLock;
-use std::sync::LazyLock;
-
-use crate::{
-    prelude::*,
-    state::{APPLICATION_STATE, ApplicationState},
+use std::{
+    path::PathBuf,
+    sync::{LazyLock, OnceLock},
 };
-use gtk::glib::translate::FromGlibPtrNone;
+
+use crate::{prelude::*, state::APPLICATION_STATE};
+use app::{AppModel, AppMsg, Page};
 use i18n_embed::LanguageLoader as _;
-use libreadymade::playbook::Playbook;
-use pages::installation::InstallationPageMsg;
 use relm4::SharedState;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 /// State related to the user's installation configuration
 static CONFIG: SharedState<cfg::ReadymadeConfig> = SharedState::new();
+
+/// The log of this run, once logging has been set up.
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 pub static LL: LazyLock<RwLock<i18n_embed::fluent::FluentLanguageLoader>> =
     LazyLock::new(|| RwLock::new(handle_l10n()));
@@ -32,210 +38,10 @@ static LOCALE_SOLVER: LazyLock<poly_l10n::LocaleFallbackSolver> = LazyLock::new(
 
 const APPID: &str = "com.fyralabs.Readymade";
 
-macro_rules! generate_pages {
-    ($Page:ident $AppModel:ident $AppMsg:ident: $($page:ident $($forward:expr)?),+$(,)?) => {paste::paste! {
-        use pages::{$([<$page:lower>]::[<$page:camel Page>]),+};
-        use pages::{$([<$page:lower>]::[<$page:camel PageOutput>]),+};
-
-
-        #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
-        pub enum $Page {
-            #[default]
-            $([< $page:camel >]),+
-        }
-
-        struct $AppModel {
-            page: $Page,
-            $(
-                [<$page:snake _page>]: relm4::Controller<[<$page:camel Page>]>,
-            )+
-        }
-
-        impl $AppModel {
-            fn _default(sender: ComponentSender<Self>) -> Self {Self {
-                page: $Page::default(),
-                $(
-                    [<$page:snake _page>]: [<$page:camel Page>]::builder()
-                        .launch(())
-                        .forward(sender.input_sender(), generate_pages!(@$page $AppMsg $($forward)?)),
-                )+
-            }}
-        }
-    }};
-    (@$page:ident $AppMsg:ident) => {paste::paste! {
-        |msg| match msg {
-            [<$page:camel PageOutput>]::Navigate(action) => $AppMsg::Navigate(action),
-        }
-    }};
-    (@$page:ident $AppMsg:ident $forward:expr) => { $forward };
-}
-
-generate_pages!(Page AppModel AppMsg:
-    Language,
-    Welcome,
-    Destination,
-    InstallationType,
-    Confirmation |msg| {
-        tracing::debug!("ConfirmationPage emitted {msg:?}");
-        match msg {
-            ConfirmationPageOutput::StartInstallation => AppMsg::StartInstallation,
-            ConfirmationPageOutput::Navigate(action) => AppMsg::Navigate(action),
-        }
-    },
-    Installation |msg| {
-        tracing::debug!("InstallationPage emitted {msg:?}");
-        match msg {
-            InstallationPageOutput::Navigate(action) => AppMsg::Navigate(action),
-            InstallationPageOutput::SendErr(s) => AppMsg::SendErr(s),
-        }
-    },
-    InstallDual,
-    InstallCustom,
-    Completed,
-    Failure,
-);
-
-#[derive(Clone, Debug)]
-pub enum NavigationAction {
-    GoTo(Page),
-    Quit,
-}
-
-#[derive(Debug)]
-enum AppMsg {
-    StartInstallation,
-    Navigate(NavigationAction),
-    SendErr(String),
-}
-
-#[allow(clippy::str_to_string)]
-#[relm4::component]
-impl SimpleComponent for AppModel {
-    type Init = ();
-
-    type Input = AppMsg;
-    type Output = ();
-
-    view! {
-        libhelium::ApplicationWindow {
-            set_title: Some("Readymade Installer"),
-            set_default_width: 550,
-            set_default_height: 600,
-            set_vexpand: true,
-
-            #[name = "overlay"]
-            #[wrap(Some)]
-            set_child = &gtk::Overlay {
-                set_hexpand: true,
-                set_vexpand: true,
-
-                #[wrap(Some)]
-                set_child = &gtk::Box {
-                    set_vexpand: true,
-                    set_orientation: gtk::Orientation::Vertical,
-                    #[transition = "SlideLeftRight"]
-                    match model.page {
-                        Page::Language => *model.language_page.widget(),
-                        Page::Welcome => *model.welcome_page.widget(),
-                        Page::Destination => *model.destination_page.widget(),
-                        Page::InstallationType => *model.installation_type_page.widget(),
-                        Page::InstallDual => *model.install_dual_page.widget(),
-                        Page::InstallCustom => *model.install_custom_page.widget(),
-                        Page::Confirmation => *model.confirmation_page.widget(),
-                        Page::Installation => *model.installation_page.widget(),
-                        Page::Completed => *model.completed_page.widget(),
-                        Page::Failure => *model.failure_page.widget(),
-                    }
-                }
-            }
-        }
-    }
-
-    // Initialize the UI.
-    fn init(
-        (): Self::Init,
-        root: Self::Root,
-        sender: ComponentSender<Self>,
-    ) -> ComponentParts<Self> {
-        // TODO: make libhelium force this
-        let display = gtk::gdk::Display::default().unwrap();
-        let settings = gtk::Settings::for_display(&display);
-
-        let theme = gtk::IconTheme::for_display(&display);
-        theme.add_resource_path("/com/fyralabs/Readymade/icons");
-        // Hydrogen (tauOS) is not shipped on every distro (Kleinia has none):
-        // only force it when installed, otherwise stay on Adwaita explicitly.
-        let has_hydrogen = theme
-            .search_path()
-            .iter()
-            .any(|dir| dir.join("Hydrogen").join("index.theme").exists());
-        settings.set_gtk_icon_theme_name(Some(if has_hydrogen { "Hydrogen" } else { "Adwaita" }));
-
-        let mut model = Self::_default(sender);
-
-        if CONFIG.read().no_langpage {
-            model.page = Page::Welcome;
-        }
-
-        if !CONFIG.read().distro.bios_support
-            && !std::fs::exists("/sys/firmware/efi").is_ok_and(|x| x)
-        {
-            model.page = Page::Failure;
-            model
-                .failure_page
-                .emit(pages::failure::FailurePageMsg::Err(t!("err-no-bios")));
-        }
-
-        let widgets = view_output!();
-
-        ComponentParts { model, widgets }
-    }
-
-    fn update(&mut self, message: Self::Input, _sender: ComponentSender<Self>) {
-        match message {
-            AppMsg::StartInstallation => {
-                let playbook = {
-                    let custom_mounts = (APPLICATION_STATE.read().installation_type
-                        == Some(cfg::InstallationType::Custom))
-                    .then(|| self.install_custom_page.model().mounts());
-                    APPLICATION_STATE
-                        .read()
-                        .to_playbook(&CONFIG.read(), custom_mounts)
-                };
-
-                match playbook {
-                    Ok(playbook) => self
-                        .installation_page
-                        .emit(InstallationPageMsg::StartInstallation(playbook)),
-                    Err(err) => {
-                        self.page = Page::Failure;
-                        self.failure_page
-                            .emit(pages::failure::FailurePageMsg::Err(format!("{err:?}")));
-                    }
-                }
-            }
-            AppMsg::Navigate(NavigationAction::GoTo(page)) => self.page = page,
-
-            // FIXME: The following code is commented out because it'd trigger relm4 to drop the
-            // RegionPage and LanguagePage, and somehow during quitting, it triggers the signal
-            // `:selected_children_changed` which causes the program to crash upon accessing the
-            // dropped components.
-            //
-            // AppMsg::Navigate(NavigationAction::Quit) => relm4::main_application().quit(),
-            AppMsg::Navigate(NavigationAction::Quit) => std::process::exit(0),
-            AppMsg::SendErr(s) => self
-                .failure_page
-                .emit(pages::failure::FailurePageMsg::Err(s)),
-        }
-    }
-}
-
 static AVAILABLE_LANGS: LazyLock<Vec<i18n_embed::unic_langid::LanguageIdentifier>> =
     LazyLock::new(|| {
         let loader = i18n_embed::fluent::fluent_language_loader!();
-        let langs: Vec<_> = loader
-            .available_languages(&Localizations)
-            .unwrap();
+        let langs: Vec<_> = loader.available_languages(&Localizations).unwrap();
         for l in &langs {
             tracing::warn!("[LANG] {}", l);
         }
@@ -259,6 +65,7 @@ fn handle_l10n() -> i18n_embed::fluent::FluentLanguageLoader {
 #[allow(clippy::missing_errors_doc)]
 #[allow(clippy::missing_panics_doc)]
 fn main() -> Result<()> {
+    #[cfg(not(feature = "demo"))]
     let _guard = sentry::init((
         "https://d5f6d7f57fee8ac5deac757e05d1b0bd@o271654.ingest.us.sentry.io/4510871707713536",
         sentry::ClientOptions {
@@ -274,35 +81,13 @@ fn main() -> Result<()> {
     let langs_th = std::thread::spawn(|| LazyLock::force(&AVAILABLE_LANGS));
     let _guard = setup_hooks();
 
+    #[cfg(not(feature = "demo"))]
     if let Some((i, _)) = std::env::args().find_position(|arg| arg == "--non-interactive") {
-        tracing::info!("Running in non-interactive mode");
-        tracing::warn!("[NI-DBG] about to read playbook from stdin...");
-        let playbook: Playbook = serde_json::from_reader(std::io::stdin())
-            .inspect_err(|e| tracing::warn!("[NI-DBG] stdin read FAILED: {:?}", e))?;
-        tracing::warn!("[NI-DBG] playbook parsed OK");
-        let progress = if let Some(channel_id) = std::env::args().nth(i.wrapping_add(1)) {
-            let sender = ipc_channel::ipc::IpcSender::connect(channel_id)?;
-            let (tx, rx) = Playbook::channel();
-            std::thread::spawn(move || {
-                if let Err(err) = rx.into_iter().try_for_each(|msg| sender.send(msg)) {
-                    tracing::error!("Failed to send progress to parent process: {err:?}");
-                }
-            });
-            tx
-        } else {
-            let (tx, _rx) = Playbook::channel();
-            tx
-        };
-
-        *LL.write() = handle_l10n();
         langs_th.join().expect("cannot join available_langs_th");
-        return playbook
-            .play(progress)
-            .inspect_err(|e| _ = sentry_eyre::capture_report(e));
+        return play_from_stdin(std::env::args().nth(i.wrapping_add(1)));
     }
 
     *CONFIG.write() = cfg::get_cfg()?;
-    *APPLICATION_STATE.write() = ApplicationState::from(&*CONFIG.read());
 
     gtk::gio::resources_register_include!("resources.gresource")?;
 
@@ -317,26 +102,45 @@ fn main() -> Result<()> {
         Result::<()>::Ok(())
     });
 
-    let default_accent = unsafe {
-        &libhelium::RGBColor::from_glib_none(std::ptr::from_mut(&mut libhelium::ffi::HeRGBColor {
-            r: 0.0,
-            g: 7.0,
-            b: 143.0,
-        }))
-    };
-
-    let app = libhelium::Application::builder()
-        .application_id(APPID)
-        .flags(libhelium::gtk::gio::ApplicationFlags::default())
-        // SAFETY: placeholder
-        .default_accent_color(default_accent)
-        .build();
+    // style.css and the icons are picked up from the resource path that matches the ID
+    let app = adw::Application::builder().application_id(APPID).build();
 
     tracing::debug!("Starting Readymade");
     *LL.write() = handle_l10n();
     langs_th.join().expect("cannot join available_langs_th");
     RelmApp::from_app(app).run::<AppModel>(());
     Ok(())
+}
+
+/// Run the playbook given on stdin, and report the progress to the IPC channel if there is one.
+#[cfg(not(feature = "demo"))]
+fn play_from_stdin(channel_id: Option<String>) -> Result<()> {
+    use libreadymade::playbook::Playbook;
+
+    tracing::info!("Running in non-interactive mode");
+    let playbook: Playbook =
+        serde_json::from_reader(std::io::stdin()).wrap_err("cannot read the playbook")?;
+
+    let (progress, receiver) = Playbook::channel();
+    let forwarder = if let Some(channel_id) = channel_id {
+        let sender = ipc_channel::ipc::IpcSender::connect(channel_id)?;
+        Some(std::thread::spawn(move || {
+            if let Err(err) = receiver.into_iter().try_for_each(|msg| sender.send(msg)) {
+                tracing::error!("Failed to send progress to parent process: {err:?}");
+            }
+        }))
+    } else {
+        None
+    };
+
+    let result = playbook
+        .play(progress)
+        .inspect_err(|e| _ = sentry_eyre::capture_report(e));
+    // the parent needs every message to tell how far a failed installation got
+    if forwarder.is_some_and(|thread| thread.join().is_err()) {
+        tracing::error!("The progress reporting thread panicked");
+    }
+    result
 }
 
 /// Returns a logging guard.
@@ -373,6 +177,9 @@ fn setup_hooks() -> impl std::any::Any {
         .keep();
     // create dir
     std::fs::create_dir_all(&temp_dir).expect("create readymade logs tempdir");
+    LOG_FILE
+        .set(temp_dir.join(readymade_log_file))
+        .expect("logging is set up once");
     let file_appender = tracing_appender::rolling::never(&temp_dir, readymade_log_file);
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 

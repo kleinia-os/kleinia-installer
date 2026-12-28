@@ -28,9 +28,8 @@ jobs:
         run: gitleaks detect --source . --redact
 
   build:
-    # build/test/package all run inside the Containerfile (the builder
-    # carries the Terra repo for libhelium); the runner only drives podman,
-    # which ubuntu-latest preinstalls — public-repo CI stays on GitHub's
+    # build/test/package all run inside the Containerfile; the runner only
+    # drives podman, which ubuntu-latest preinstalls — public-repo CI stays on GitHub's
     # free hosted runners and keeps working for forks
     runs-on: ubuntu-latest
     timeout-minutes: 60

@@ -13,9 +13,6 @@ build:
     cargo build --release
     mkdir -p build-out
     cp target/release/readymade build-out/
-    # libhelium-1 is the one C dependency missing from Fedora repos:
-    # bundle the runtime .so next to the binary so nfpm ships both
-    cp -L /usr/lib64/libhelium-1.so.1 build-out/
 
 test:
     test -x build-out/readymade

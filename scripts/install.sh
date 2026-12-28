@@ -1,32 +1,10 @@
 #!/bin/bash
 set -x
 
-# This script install all language files and templates,
+# This script installs the templates and the desktop integration files,
 # taking the root directory as an optional argument.
 
 root=`realpath ${1-/}`
-#for langfile in po/*.po; do
-#    install -Dd $root/usr/share/locale/$(basename $langfile .po)/LC_MESSAGES
-#    msgfmt $langfile -o $root/usr/share/locale/$(basename $langfile .po)/LC_MESSAGES/com.fyralabs.Readymade.mo
-#done
-
-BENTO=`sed -nE 's@^\s+const BENTO_ASSETS_PATH: &str = "(.+)";$@\1@p' src/pages/installation.rs | head -n1`
-
-for f in po/*; do
-    install -Dm644 {,$root/$BENTO/}$f/readymade.ftl
-done
-
-pushd data
-for f in *.webp; do
-    install -Dm644 {,$root/$BENTO/}$f
-done
-ln -s kleinia-welcome-light.webp $root/$BENTO/1
-ln -s kleinia-welcome-dark.webp $root/$BENTO/1-dark
-ln -s kleinia-docs-light.webp $root/$BENTO/2
-ln -s kleinia-docs-dark.webp $root/$BENTO/2-dark
-ln -s kleinia-community-light.webp $root/$BENTO/3
-ln -s kleinia-community-dark.webp $root/$BENTO/3-dark
-popd
 
 pushd templates
 for dir in `ls -d */`; do

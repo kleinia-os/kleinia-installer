@@ -77,8 +77,24 @@ fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Containe
     container
 }
 
+/// The steps of [`Playbook::play`], in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// The disk provisioner is partitioning the disk. It also writes the system if the playbook has
+    /// no filesystem provisioner.
+    Disk,
+    /// The filesystem provisioner is writing the system.
+    Files,
+    /// The post-installation modules are running.
+    System,
+    /// The filesystem provisioner is cleaning up.
+    Cleanup,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PlaybookProgress {
+    /// Start of a step of the playbook
+    Phase(Phase),
     /// Start of a stage
     Stage(String),
     /// Progress report inside of the stage
@@ -91,7 +107,27 @@ thread_local! {
     pub(crate) static PROGRESS_SENDER: RefCell<Option<mpsc::Sender<PlaybookProgress>>> = const { RefCell::new(None) };
 }
 
+fn report_phase(phase: Phase) {
+    PROGRESS_SENDER.with_borrow(|tx| {
+        if let Some(tx) = tx.as_ref()
+            && tx.send(PlaybookProgress::Phase(phase)).is_err()
+        {
+            tracing::debug!(?phase, "Nobody is listening for progress");
+        }
+    });
+}
+
 impl Playbook {
+    /// The phases that [`Self::play`] goes through for this playbook.
+    #[must_use]
+    pub fn phases(&self) -> Vec<Phase> {
+        if self.filesystem_provisioner.is_some() {
+            vec![Phase::Disk, Phase::Files, Phase::System, Phase::Cleanup]
+        } else {
+            vec![Phase::Disk, Phase::System]
+        }
+    }
+
     #[must_use]
     pub fn channel() -> (
         mpsc::Sender<PlaybookProgress>,
@@ -109,21 +145,25 @@ impl Playbook {
         PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = Some(progress));
         // todo: maybe use a guard here
         let result = (|| {
+            report_phase(Phase::Disk);
             tracing::warn!("[PB-DBG] step1: disk_provisioner.run()");
             let mounts = self.disk_provisioner.run(self)?;
             tracing::warn!("[PB-DBG] step1 done, mounts={:?}", mounts);
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
+                report_phase(Phase::Files);
                 tracing::warn!("[PB-DBG] step2: filesystem_provisioner.run()");
                 filesystem_provisioner.run(self, &mounts)?;
                 tracing::warn!("[PB-DBG] step2 done");
             }
 
+            report_phase(Phase::System);
             tracing::warn!("[PB-DBG] step3: setup_system()");
             if let Err(e) = self.setup_system(&mounts) { tracing::warn!("[PB-DBG] step3 err: {:?}, continuing", e); }
             // postinstall errors and panics are non-fatal for 0.1
             tracing::warn!("[PB-DBG] step3 done");
 
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
+                report_phase(Phase::Cleanup);
                 tracing::warn!("[PB-DBG] step4: cleanup()");
                 filesystem_provisioner.cleanup(self, &mounts)?;
                 tracing::warn!("[PB-DBG] step4 done");
@@ -264,5 +304,32 @@ impl Playbook {
                 Ok(())
             })
             .try_collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::provisioners::{DiskProvisioner, disk::repart::Repart};
+
+    #[test]
+    fn a_failure_is_preceded_by_its_phase() {
+        let playbook = Playbook {
+            destination_disk: "/nonexistent/disk".into(),
+            encryption: None,
+            disk_provisioner: DiskProvisioner::Repart(Repart {
+                directory: "/nonexistent/definitions".into(),
+                copy_source: None,
+            }),
+            filesystem_provisioner: None,
+            postinstall: vec![],
+        };
+        let (tx, rx) = Playbook::channel();
+        assert!(playbook.play(tx).is_err());
+        assert!(matches!(
+            rx.into_iter().collect_vec()[..],
+            [PlaybookProgress::Phase(Phase::Disk)]
+        ));
+        assert_eq!(playbook.phases(), [Phase::Disk, Phase::System]);
     }
 }

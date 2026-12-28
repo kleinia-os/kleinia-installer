@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# kleinia-installer RPM: the installer binary, its app icon and the bundled
-# libhelium runtime. Distro-facing config (readymade.toml, repart-cfgs,
-# desktop entries) lives in the kleinia assembly repo's files tree — single
-# source of truth for distro config.
+# kleinia-installer RPM: the installer binary and its app icon. Distro-facing
+# config (readymade.toml, repart-cfgs, desktop entries) lives in the kleinia
+# assembly repo's files tree — single source of truth for distro config.
 name: kleinia-installer
 arch: x86_64
 platform: linux
@@ -14,17 +13,17 @@ maintainer: KleiniaOS <dev@kleinia.io>
 description: |
   ReadyMade GUI installer for Kleinia (FyraLabs readymade with Kleinia
   pipeline fixes). Installs the bootc image embedded in the live ISO to
-  disk. Bundles libhelium-1 (not available in Fedora repos).
+  disk.
 vendor: KleiniaOS
 homepage: https://github.com/kleinia-os/kleinia-installer
 license: GPL-3.0-or-later
+depends:
+  - gtk4 >= 4.16
+  - libadwaita >= 1.6
+  - udisks2
 contents:
   - src: build-out/readymade
     dst: /usr/bin/readymade
-    file_info:
-      mode: 0755
-  - src: build-out/libhelium-1.so.1
-    dst: /usr/lib64/libhelium-1.so.1
     file_info:
       mode: 0755
   - src: data/com.fyralabs.pkexec.readymade.policy
