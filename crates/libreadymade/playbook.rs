@@ -10,7 +10,11 @@ use crate::backend::provisioners::filesystem::FileSystemProvisionerModule;
 use crate::backend::util::sys::check_uefi;
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, path::PathBuf, sync::mpsc};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+};
 use sys_mount::MountFlags;
 use tiffin::{Container, MountTarget};
 
@@ -229,7 +233,10 @@ impl Playbook {
         if result.is_err()
             && let Some(mounts) = &provisioned
         {
+            // The partitions have to be released before their mappers are closed, or the mapper is
+            // still held by the mounted filesystem.
             unmount_targets(mounts);
+            release_target_mappers(mounts);
         }
         PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = None);
         result
@@ -408,6 +415,41 @@ fn target_devices(mounts: &Mounts) -> Vec<PathBuf> {
     devices
 }
 
+/// Close the LUKS mappers of the targets of `mounts` that are still open after the installation
+/// failed.
+///
+/// A closed mapper is what frees the partition it was opened from: while the mapper exists, the
+/// partition stays held by `dm-crypt` and the next attempt of the installation cannot overwrite it
+/// with `systemd-repart --empty=force`, even though nothing is mounted on it any more.
+///
+/// The mapper paths are taken out of [`crate::backend::mounts::MAPPER_CACHE`] before `cryptsetup`
+/// runs, so that the cache is not locked across an external command.
+fn release_target_mappers(mounts: &Mounts) {
+    let nodes = mounts
+        .0
+        .iter()
+        .map(|mount| mount.partition.display().to_string())
+        .collect_vec();
+    let mut mappers = Vec::new();
+    {
+        let mut cache = crate::backend::mounts::MAPPER_CACHE.write();
+        if let Some(cache) = Arc::get_mut(&mut *cache) {
+            for node in &nodes {
+                mappers.extend(cache.remove(node));
+            }
+        } else {
+            // Something else holds the cache, so its entries cannot be removed. Closing the
+            // mappers is what matters here, so they are closed anyway.
+            tracing::warn!("The mapper cache is shared, keeping its entries");
+            for node in &nodes {
+                mappers.extend(cache.get(node).cloned());
+            }
+        }
+    };
+
+    crate::backend::mounts::close_mappers_with(Path::new("cryptsetup"), &mappers);
+}
+
 /// The mount points in `mount_table` whose source device is one of `devices`, deepest first.
 fn target_mountpoints(devices: &[PathBuf], mount_table: &str) -> Vec<PathBuf> {
     let mut mountpoints = mount_table
@@ -557,6 +599,34 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("the playbook error is not the failure of the setup lock file");
         assert_eq!(io_error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn the_mappers_of_the_failed_targets_are_released_and_forgotten() {
+        // A partition that was decrypted during the failed run, so it has a mapper in the cache.
+        // The mapper does not exist, so closing it fails, which this best effort step only logs.
+        let node = "/dev/nonexistent-readymade-encrypted-target";
+        let mapper = PathBuf::from("/dev/mapper/readymade-test-nonexistent");
+        Arc::get_mut(&mut *crate::backend::mounts::MAPPER_CACHE.write())
+            .expect("the mapper cache is shared")
+            .insert(node.to_owned(), mapper);
+
+        let mounts = Mounts(vec![Mount::new(
+            PathBuf::from(node),
+            PathBuf::from("/readymade-test-encrypted-target"),
+            String::new(),
+            Some(EncryptionOption::KeyFile),
+            Some("readymade-test-nonexistent".to_owned()),
+        )]);
+        release_target_mappers(&mounts);
+
+        assert!(
+            crate::backend::mounts::MAPPER_CACHE
+                .read()
+                .get(node)
+                .is_none(),
+            "the mapper of the failed target is still cached"
+        );
     }
 
     #[test]

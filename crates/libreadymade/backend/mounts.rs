@@ -174,6 +174,10 @@ impl MapperCache {
     pub(crate) fn insert(&mut self, node: String, path: PathBuf) {
         self.cache.insert(node, path);
     }
+
+    pub(crate) fn remove(&mut self, node: &str) -> Option<PathBuf> {
+        self.cache.remove(node)
+    }
 }
 /// Close the LUKS mapper device `mapper`.
 ///
@@ -192,6 +196,39 @@ pub fn cryptsetup_close(mapper: &str) -> Result<(), color_eyre::eyre::Error> {
         );
     }
     Ok(())
+}
+
+/// Close each of the mapper devices in `mappers`, named by the file name of their path, with the
+/// `cryptsetup` binary at `cryptsetup`.
+///
+/// A mapper that cannot be closed is logged and the remaining ones are still closed: the caller
+/// runs this while cleaning up after a failure it has to report itself, and closing the mapper of
+/// a partition that is not open any more is not a reason to skip the others.
+pub(crate) fn close_mappers_with(cryptsetup: &Path, mappers: &[PathBuf]) {
+    for mapper in mappers {
+        let Some(name) = mapper.file_name().and_then(|name| name.to_str()) else {
+            tracing::warn!("Cannot derive the mapper name from {}", mapper.display());
+            continue;
+        };
+        match std::process::Command::new(cryptsetup)
+            .args(["close", name])
+            .status()
+        {
+            Ok(status) if status.success() => {
+                tracing::info!("Closed the LUKS mapper {name}");
+            }
+            Ok(status) => {
+                tracing::warn!(
+                    "`{} close {name}` failed with {:?}",
+                    cryptsetup.display(),
+                    status.code()
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Failed to run `{} close {name}`: {e}", cryptsetup.display());
+            }
+        }
+    }
 }
 
 // global cache, so we can clean up these devices later
@@ -523,6 +560,44 @@ mod tests {
         assert!(
             !err.contains("/dev/nonexistent-plain-boot"),
             "the unencrypted partition was treated as LUKS: {err}"
+        );
+    }
+
+    #[test]
+    fn close_mappers_with_does_not_fail_on_a_missing_cryptsetup() {
+        // Best effort: the installation has already failed and the caller reports that failure, so
+        // an unavailable `cryptsetup` is only logged here.
+        close_mappers_with(
+            Path::new("/nonexistent/cryptsetup"),
+            &[PathBuf::from("/dev/mapper/root")],
+        );
+    }
+
+    #[test]
+    fn close_mappers_with_closes_every_mapper_by_its_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        let cryptsetup = dir.path().join("cryptsetup");
+        std::fs::write(
+            &cryptsetup,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", closed.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cryptsetup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        close_mappers_with(
+            &cryptsetup,
+            &[
+                PathBuf::from("/dev/mapper/root"),
+                PathBuf::from("/dev/mapper/var-data"),
+            ],
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&closed).unwrap(),
+            "close root\nclose var-data\n"
         );
     }
 
