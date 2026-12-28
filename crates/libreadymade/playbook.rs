@@ -77,6 +77,50 @@ fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Containe
     container
 }
 
+/// The LUKS key file written before the disk is provisioned.
+///
+/// The file is removed again when the guard is dropped, so that a failed installation does not
+/// leave the passphrase behind.
+struct LuksKeyfile(PathBuf);
+
+impl LuksKeyfile {
+    /// Write `key` to `path`, which must not exist yet, and restrict it to its owner.
+    ///
+    /// The key is written without a trailing newline, since `systemd-repart` and `cryptsetup`
+    /// treat every byte of the file as part of the passphrase.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be created or written.
+    fn write(path: &Path, key: &str) -> Result<Self> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .wrap_err_with(|| {
+                format!("Failed to create the LUKS key file at {}", path.display())
+            })?;
+        file.write_all(key.as_bytes())
+            .wrap_err_with(|| format!("Failed to write the LUKS key file at {}", path.display()))?;
+        Ok(Self(path.to_owned()))
+    }
+}
+
+impl Drop for LuksKeyfile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            tracing::warn!(
+                "Failed to remove the LUKS key file at {}: {e}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 /// The steps of [`Playbook::play`], in the order they run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -143,6 +187,15 @@ impl Playbook {
     /// Returns an error if provisioning, system setup or cleanup fails.
     pub fn play(&self, progress: mpsc::Sender<PlaybookProgress>) -> Result<()> {
         PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = Some(progress));
+        // The key file has to exist before the disk provisioner runs `systemd-repart --key-file`,
+        // and it is removed again once the playbook is done, successfully or not.
+        let _keyfile = match &self.encryption {
+            Some(encryption) => Some(LuksKeyfile::write(
+                &crate::consts::luks_keyfile_path(),
+                &encryption.encryption_key,
+            )?),
+            None => None,
+        };
         // todo: maybe use a guard here
         let result = (|| {
             report_phase(Phase::Disk);
@@ -311,6 +364,7 @@ impl Playbook {
 mod tests {
     use super::*;
     use crate::backend::provisioners::{DiskProvisioner, disk::repart::Repart};
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_failure_is_preceded_by_its_phase() {
@@ -331,5 +385,39 @@ mod tests {
             [PlaybookProgress::Phase(Phase::Disk)]
         ));
         assert_eq!(playbook.phases(), [Phase::Disk, Phase::System]);
+    }
+
+    #[test]
+    fn the_luks_key_file_holds_the_passphrase_and_is_removed_with_its_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readymade-luks.key");
+
+        {
+            let _guard = LuksKeyfile::write(&path, "a passphrase").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"a passphrase");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "the key file is not restricted to its owner"
+            );
+        }
+
+        assert!(
+            !path.exists(),
+            "the key file was not removed with its guard"
+        );
+    }
+
+    #[test]
+    fn the_luks_key_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readymade-luks.key");
+        std::fs::write(&path, "a previous passphrase").unwrap();
+
+        assert!(LuksKeyfile::write(&path, "a passphrase").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a previous passphrase"
+        );
     }
 }
