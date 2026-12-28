@@ -27,13 +27,12 @@ impl Bootc {
         let enforce_sigpolicy = &self.enforce_sigpolicy;
         let args = &self.args;
 
-        tracing::info!(imgref=?self.imgref, "running bootc install to-filesystem");
-
-        tracing::warn!(
-            "[KLEINIA-DEBUG] bootc_copy: imgref={}, target={:?}",
-            imgref,
-            target_root
+        tracing::info!(
+            imgref = %imgref,
+            target_root = %target_root.display(),
+            "Running `bootc install to-filesystem`"
         );
+
         let bootc_result = std::process::Command::new("bootc")
             .args(["install", "to-filesystem", "--source-imgref", imgref])
             .args(
@@ -49,15 +48,11 @@ impl Bootc {
 
         match bootc_result {
             Ok(status) => {
-                tracing::warn!("[KLEINIA-DEBUG] bootc exit: {:?}", status.code());
-                tracing::warn!("[KLEINIA-DEBUG] bootc stdout: {}", "(inherited)");
-                tracing::warn!("[KLEINIA-DEBUG] bootc stderr: {}", "(inherited)");
                 if !status.success() {
                     bail!("bootc install failed with exit code {:?}", status.code());
                 }
             }
             Err(e) => {
-                tracing::warn!("[KLEINIA-DEBUG] bootc spawn error: {:?}", e);
                 bail!("failed to spawn bootc: {:?}", e);
             }
         }
@@ -160,53 +155,42 @@ impl FileSystemProvisionerModule for Bootc {
                 .map(|e| e.encryption_key.as_str()),
         )?;
 
-        tracing::warn!(
-            "[KLEINIA-DEBUG] bootc run() started, tmproot={:?}",
-            bootc_rootfs_mountpoint
+        tracing::debug!(
+            tmproot = %bootc_rootfs_mountpoint.display(),
+            "Mounted the target partitions"
         );
-        tracing::warn!("[KLEINIA-DEBUG] mounts: {:?}", sorted_mounts);
 
         // Live env workaround: /var/tmp is on a tiny tmpfs; redirect it to
         // the target disk so bootc can stage image layers there
         let scratch = bootc_rootfs_mountpoint.join("var/tmp");
         std::fs::create_dir_all(&scratch)?;
         let scratch_str = scratch.to_str().unwrap_or_default();
-        tracing::warn!(
-            "[KLEINIA-DEBUG] var/tmp redirect: mount --bind {} /var/tmp",
-            scratch_str
-        );
         let vt_status = std::process::Command::new("mount")
             .args(["--bind", scratch_str, "/var/tmp"])
             .status();
-        tracing::warn!("[KLEINIA-DEBUG] var/tmp redirect result: {:?}", vt_status);
         var_tmp_redirected.set(vt_status.is_ok_and(|status| status.success()));
+        tracing::debug!(
+            redirected = var_tmp_redirected.get(),
+            "Redirected /var/tmp onto the target disk for bootc"
+        );
 
         // Live env workaround: bind /dev into target (bootc needs device nodes)
         let devdir = bootc_rootfs_mountpoint.join("dev");
         std::fs::create_dir_all(&devdir)?;
         let devdir_str = devdir.to_str().unwrap_or_default();
-        tracing::warn!(
-            "[KLEINIA-DEBUG] /dev bind: mount --rbind /dev {}",
-            devdir_str
-        );
         let dev_status = std::process::Command::new("mount")
             .args(["--rbind", "/dev", devdir_str])
             .status();
-        tracing::warn!("[KLEINIA-DEBUG] /dev bind result: {:?}", dev_status);
+        tracing::debug!(?dev_status, "Bound /dev into the target root");
         // The live /dev is shared-propagation (systemd default): without
         // rslave below, unmounting anything under target/dev later (umount_all,
         // umount -R, cleanup) propagates back and unmounts the LIVE /dev/pts —
         // after which no new pty can be created in the live session
         // ("Failed to create pseudo terminal device"). rslave receives
         // propagation but never sends it back — same trick nspawn/docker use.
-        tracing::warn!("[KLEINIA-DEBUG] /dev make-rslave: {}", devdir_str);
         let slave_status = std::process::Command::new("mount")
             .args(["--make-rslave", devdir_str])
             .status();
-        tracing::warn!(
-            "[KLEINIA-DEBUG] /dev make-rslave result: {:?}",
-            slave_status
-        );
         if !slave_status.map_or(true, |s| s.success()) {
             bail!(
                 "mount --make-rslave {} failed — refusing to continue without propagation isolation",
@@ -214,31 +198,9 @@ impl FileSystemProvisionerModule for Bootc {
             );
         }
 
-        // List what's in the target root
-        tracing::warn!("[KLEINIA-DEBUG] target root contents:");
-        if let Ok(entries) = std::fs::read_dir(bootc_rootfs_mountpoint) {
-            for e in entries.filter_map(|e| e.ok()) {
-                tracing::warn!(
-                    "[KLEINIA-DEBUG]   {:?} (dir={})",
-                    e.file_name(),
-                    e.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                );
-            }
-        }
-        tracing::warn!(
-            "[KLEINIA-DEBUG] df of /var/tmp: {:?}",
-            std::process::Command::new("df")
-                .arg("-h")
-                .arg("/var/tmp")
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        );
-
-        tracing::warn!("[KLEINIA-DEBUG] calling bootc_copy now...");
         // Self-bind non-mountpoint dirs (bootc requires only mount points)
-        tracing::warn!("[KLEINIA-DEBUG] self-binding non-mountpoint dirs...");
         if let Ok(entries) = std::fs::read_dir(bootc_rootfs_mountpoint) {
-            for entry in entries.filter_map(|e| e.ok()) {
+            for entry in entries.filter_map(std::result::Result::ok) {
                 let path = entry.path();
                 if path.is_dir() {
                     Self::self_bind(&path)?;
@@ -247,9 +209,7 @@ impl FileSystemProvisionerModule for Bootc {
         }
 
         self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
-        tracing::warn!("[KLEINIA-DEBUG] bootc_copy returned OK");
 
-        tracing::warn!("[KLEINIA-DEBUG] run() complete");
         Ok(())
     }
 

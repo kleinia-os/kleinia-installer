@@ -19,7 +19,7 @@ pub fn is_oci_copy_source(copy_source: &str) -> bool {
         .any(|prefix| copy_source.starts_with(prefix))
 }
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all, fields(action))]
 fn podman_stdout(args: &[&str], action: &str) -> Result<String> {
     tracing::trace!(?args, "running `podman {action}`");
     let mut cmd = Command::new("podman");

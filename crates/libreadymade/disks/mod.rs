@@ -28,9 +28,9 @@ pub fn detect_os() -> Vec<Disk> {
 
     tracing::debug!(?disks, "Found disks");
 
-    let osprobe: HashMap<_, _> = OSProbe::scan()
-        .map(|probe| (probe.into_iter().map(|os| (os.part, os.os_name_pretty))).collect())
-        .unwrap_or_default();
+    let osprobe: HashMap<_, _> = OSProbe::scan().map_or_default(|probe| {
+        (probe.into_iter().map(|os| (os.part, os.os_name_pretty))).collect()
+    });
 
     (disks.into_iter())
         .filter(|disk| is_valid_disk(live_device.as_deref(), disk))

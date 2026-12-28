@@ -295,7 +295,12 @@ fn probe_fstype(device: &Path) -> Result<String> {
 ///
 /// Returns an error if the deployed system of the target root cannot be located.
 fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Result<Container> {
-    let mut container = Container::new(deployment_root(tempdir.path())?);
+    let system_root = deployment_root(tempdir.path())?;
+    tracing::info!(
+        system_root = %system_root.display(),
+        "Configuring the deployed system"
+    );
+    let mut container = Container::new(system_root);
 
     for mount in &mounts.0 {
         if is_the_root_mount(mount) {
@@ -478,7 +483,7 @@ impl Playbook {
     /// that a playbook that cannot work leaves the machine as it found it.
     fn play_checked(&self) -> Result<()> {
         report_phase(Phase::Preflight);
-        tracing::warn!("[PB-DBG] step0: preflight");
+        tracing::debug!("Checking the requirements of the installation");
         let checks = crate::backend::preflight::run(self);
         for check in &checks {
             tracing::debug!(id = check.id, passed = check.passed, "Pre-flight check");
@@ -497,10 +502,8 @@ impl Playbook {
             });
         }
         if let Some(report) = crate::backend::preflight::failure_report(&checks) {
-            tracing::warn!("[PB-DBG] preflight failed:\n{report}");
             bail!("{report}");
         }
-        tracing::warn!("[PB-DBG] step0 done");
         self.run_phases()
     }
 
@@ -520,29 +523,24 @@ impl Playbook {
         let mut provisioned: Option<Mounts> = None;
         let result = (|| {
             report_phase(Phase::Disk);
-            tracing::warn!("[PB-DBG] step1: disk_provisioner.run()");
+            tracing::debug!("Partitioning the destination disk");
             let mounts = self.disk_provisioner.run(self)?;
             provisioned = Some(mounts.clone());
-            tracing::warn!("[PB-DBG] step1 done, mounts={:?}", mounts);
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
                 report_phase(Phase::Files);
-                tracing::warn!("[PB-DBG] step2: filesystem_provisioner.run()");
+                tracing::debug!("Writing the system with the filesystem provisioner");
                 filesystem_provisioner.run(self, &mounts)?;
-                tracing::warn!("[PB-DBG] step2 done");
             }
 
             report_phase(Phase::System);
-            tracing::warn!("[PB-DBG] step3: setup_system()");
+            tracing::debug!("Configuring the installed system");
             self.setup_system(&mounts)?;
-            tracing::warn!("[PB-DBG] step3 done");
 
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
                 report_phase(Phase::Cleanup);
-                tracing::warn!("[PB-DBG] step4: cleanup()");
+                tracing::debug!("Cleaning up after the filesystem provisioner");
                 filesystem_provisioner.cleanup(self, &mounts)?;
-                tracing::warn!("[PB-DBG] step4 done");
             }
-            tracing::warn!("[PB-DBG] ALL STEPS COMPLETE");
             Ok(())
         })();
         if result.is_err()
@@ -556,9 +554,8 @@ impl Playbook {
         result
     }
 
-    #[tracing::instrument]
+    #[tracing::instrument(skip_all, fields(destination_disk = %self.destination_disk.display()))]
     fn setup_system(&self, mounts: &Mounts) -> Result<()> {
-        tracing::warn!("[PB-DBG] setup_system: creating lockfile");
         let lockfile_path = "/var/run/readymade-setup.lock";
         std::fs::write(lockfile_path, b"")?;
         // The lock file tells `inner_sys_setup` that it runs inside the target system, so it has to
@@ -570,16 +567,17 @@ impl Playbook {
             }
         }
 
-        tracing::warn!("[PB-DBG] setup_system: creating tempdir");
         let tempdir = tempfile::tempdir()?;
-        tracing::warn!("[PB-DBG] setup_system: tempdir={:?}", tempdir.path());
+        tracing::debug!(
+            scratch = %tempdir.path().display(),
+            "Created the scratch directory for the target root"
+        );
 
         // The modules run inside the chroot, where the filesystem types of the partitions cannot be
         // determined any more, so what is missing is probed here while the devices are still the
         // ones of the live environment.
         let mounts = with_fstypes(mounts).wrap_err("Failed to determine the filesystem types")?;
 
-        tracing::warn!("[PB-DBG] setup_system: calling mounts_to_container()");
         // The target root is mounted first, so that the system deployed inside it can be located;
         // it stays mounted while the modules run and is unmounted after the container, which is
         // dropped first because it comes last.
@@ -592,13 +590,10 @@ impl Playbook {
         )?;
         let mut container = mounts_to_container(&tempdir, &mounts)
             .wrap_err("Failed to locate the deployed system")?;
-        tracing::warn!("[PB-DBG] setup_system: container created, entering chroot...");
-        tracing::warn!("[PB-DBG] setup_system: entering container.run()...");
         container
             .run(|| self.inner_sys_setup(&mounts))
             .wrap_err("Failed to enter the installed system")?
             .wrap_err("Failed to configure the installed system")?;
-        tracing::warn!("[PB-DBG] setup_system: inner_sys_setup OK");
 
         Ok(())
     }
@@ -614,7 +609,7 @@ impl Playbook {
     ///
     /// Panics if called outside [`Self::play`], or if progress cannot be reported.
     #[allow(clippy::unwrap_in_result)]
-    #[tracing::instrument]
+    #[tracing::instrument(skip_all, fields(destination_disk = %self.destination_disk.display()))]
     pub fn inner_sys_setup(&self, mounts: &Mounts) -> Result<()> {
         // ===SAFETY CHECK===
         // Let's make sure we're NOT running OUTSIDE the chroot jail
@@ -673,12 +668,16 @@ impl Playbook {
             .inspect(|(_, module)| tracing::debug!(?module, "Running module"))
             .map(|(i, module)| {
                 PROGRESS_SENDER.with_borrow(|tx| {
-                    if let Some(tx) = tx.as_ref() {
-                        let _ = tx.send(PlaybookProgress::PostModule(
-                            module.name().to_owned(),
-                            i,
-                            self.postinstall.len(),
-                        ));
+                    if let Some(tx) = tx.as_ref()
+                        && tx
+                            .send(PlaybookProgress::PostModule(
+                                module.name().to_owned(),
+                                i,
+                                self.postinstall.len(),
+                            ))
+                            .is_err()
+                    {
+                        tracing::debug!(module = module.name(), "Nobody is listening for progress");
                     }
                 });
                 module.run(&context)?;

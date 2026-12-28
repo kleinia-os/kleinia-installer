@@ -270,7 +270,6 @@ pub fn luks_decrypt(node: &str, passphrase: &str, label: &str) -> color_eyre::Re
         return Ok(path.clone());
     }
 
-    tracing::debug!("Decrypting LUKS partition");
     let mut key_file = tempfile::NamedTempFile::new()?;
     std::io::Write::write_all(&mut key_file, passphrase.as_bytes())
         .wrap_err("cannot write to key file")?;
@@ -288,6 +287,7 @@ pub fn luks_decrypt(node: &str, passphrase: &str, label: &str) -> color_eyre::Re
     }
 
     let mapper = PathBuf::from(format!("/dev/mapper/{label}"));
+    tracing::info!(partition = node, ?label, "Opened the LUKS partition");
 
     // Add to cache
     Arc::get_mut(&mut *MAPPER_CACHE.write())

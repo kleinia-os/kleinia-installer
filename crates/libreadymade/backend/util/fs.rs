@@ -269,7 +269,7 @@ fn copy_attributes_handle_xattr(src_path: &Path, dest_path: &Path) {
     }
 }
 
-#[tracing::instrument]
+#[tracing::instrument(skip_all, fields(dest = %dest_path.display()))]
 fn copy_attributes_handle_timestamps(
     dest_path: &Path,
     metadata: &std::fs::Metadata,
@@ -367,7 +367,7 @@ pub fn copy_dir_uutils<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> color_
 /// assert_eq!(partition_number.unwrap(), 2);
 ///
 /// ```
-#[tracing::instrument]
+#[tracing::instrument(skip_all, fields(partition = %partition_path.display()))]
 pub fn partition_number(partition_path: &Path) -> color_eyre::Result<usize> {
     // first, let's
     let metadata = std::fs::metadata(partition_path)?;
@@ -395,7 +395,7 @@ pub fn partition_number(partition_path: &Path) -> color_eyre::Result<usize> {
 /// # Errors
 ///
 /// Returns an error if the device's entry in `/sys/class/block` cannot be read.
-#[tracing::instrument]
+#[tracing::instrument(skip_all, fields(dev = %dev.display()))]
 pub fn get_maj_min(dev: &Path) -> color_eyre::Result<String> {
     let sys_path = format!(
         "/sys/class/block/{}",
@@ -415,7 +415,7 @@ pub fn get_maj_min(dev: &Path) -> color_eyre::Result<String> {
 /// # Errors
 ///
 /// Returns an error if the partition's device number or parent device cannot be resolved via sysfs.
-#[tracing::instrument]
+#[tracing::instrument(skip_all, fields(partition = %partition_path.display()))]
 pub fn get_whole_disk(partition_path: &Path) -> color_eyre::Result<String> {
     let majmin = get_maj_min(partition_path)?;
     let sys_path = format!("/sys/dev/block/{majmin}");

@@ -14,7 +14,7 @@ pub struct OSProbe {
 }
 
 impl OSProbe {
-    #[tracing::instrument]
+    #[tracing::instrument(skip_all, fields(entry))]
     pub fn from_entry(entry: &str) -> Self {
         let parts = tracing::debug_span!("OS Probe Entry", ?entry)
             .in_scope(|| entry.split(':').collect_vec());

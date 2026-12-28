@@ -95,7 +95,8 @@ pub fn generate_fstab(mounts: &Mounts, root: &Path) -> color_eyre::Result<String
 
     for mount in partitions {
         if ostree && mount.mountpoint == Path::new("/") {
-            tracing::debug!(
+            tracing::info!(
+                mountpoint = %mount.mountpoint.display(),
                 "Leaving the root mount out of fstab: the deployment mounts it from the kernel \
                  command line"
             );
@@ -125,7 +126,10 @@ pub fn generate_fstab(mounts: &Mounts, root: &Path) -> color_eyre::Result<String
 ///
 /// Returns an error if the UUID of the partition (or, for LUKS partitions, its decrypted mapper
 /// device) cannot be found.
-#[tracing::instrument]
+#[tracing::instrument(
+    skip_all,
+    fields(mountpoint = %mount.mountpoint.display(), fstype = %fstype)
+)]
 pub fn fstab_entry(mount: &Mount, fstype: &str) -> color_eyre::Result<String> {
     const FALLBACK_FS: &str = "auto";
     const FALLBACK_OPTS: &str = "defaults";
