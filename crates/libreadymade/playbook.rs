@@ -186,6 +186,97 @@ impl Drop for TargetRoot {
     }
 }
 
+/// Fill in the filesystem type of every mount of `mounts` that carries none, by probing its device
+/// on the host.
+///
+/// The type cannot be determined once the chroot is entered: the root of the chroot is a directory
+/// inside the root volume, so `/proc/mounts` there lists neither that volume nor its device, and
+/// `lsblk` and `blkid` would have to be installed in the image to probe the superblock instead.
+/// The live environment that mounts the partitions has both, and its `lsblk` reads the superblock
+/// through `libblkid` rather than through the `udev` database, so it needs no `/dev/disk/by-*`
+/// links, which a stock `udev` does not provide for filesystem types anyway.
+///
+/// An encrypted partition is probed through the mapper device it was opened to, which
+/// [`crate::backend::mounts::MAPPER_CACHE`] holds from the mount that opened it: probing the
+/// partition itself would report `crypto_LUKS` instead of the filesystem inside the container.
+///
+/// # Errors
+///
+/// Returns an error if an encrypted partition has not been decrypted, if `lsblk` cannot be run or
+/// fails, or if it reports no filesystem type for the device.
+fn with_fstypes(mounts: &Mounts) -> Result<Mounts> {
+    let mut completed = Vec::with_capacity(mounts.0.len());
+    for mount in &mounts.0 {
+        if mount.fstype.is_some() {
+            completed.push(mount.clone());
+            continue;
+        }
+
+        let device = if mount.encryption_type.is_some() {
+            let mapper_cache = crate::backend::mounts::MAPPER_CACHE.read();
+            mapper_cache
+                .get(&mount.partition.display().to_string())
+                .cloned()
+                .ok_or_else(|| eyre!("{} has not been decrypted", mount.partition.display()))?
+        } else {
+            mount.partition.clone()
+        };
+
+        let fstype = probe_fstype(&device)?;
+        tracing::debug!(
+            device = %device.display(),
+            %fstype,
+            "Probed the filesystem type of a mount"
+        );
+        completed.push(mount.clone().with_fstype(fstype));
+    }
+    Ok(Mounts(completed))
+}
+
+/// The filesystem type `lsblk` reports, from the output of
+/// `lsblk --noheadings --list --output FSTYPE <device>`.
+///
+/// That output holds one type per filesystem on the device and is empty when it finds none.
+fn fstype_from_lsblk(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .find(|fstype| !fstype.is_empty())
+        .map(str::to_owned)
+}
+
+/// The filesystem type of `device`, probed with `lsblk` on the host.
+///
+/// # Errors
+///
+/// Returns an error if `lsblk` cannot be run or exits unsuccessfully, or if it reports no
+/// filesystem type.
+fn probe_fstype(device: &Path) -> Result<String> {
+    let output = Command::new("lsblk")
+        .args(["--noheadings", "--list", "--output", "FSTYPE"])
+        .arg(device)
+        .output()
+        .wrap_err_with(|| {
+            format!(
+                "cannot run lsblk to probe the filesystem type of {}",
+                device.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "`lsblk --noheadings --list --output FSTYPE {}` failed: {}",
+            device.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    fstype_from_lsblk(&output.stdout).ok_or_else(|| {
+        eyre!(
+            "cannot determine the filesystem type of {}",
+            device.display()
+        )
+    })
+}
+
 /// Mount the partitions of `mounts` under the installed system, and return a container that runs
 /// code inside it.
 ///
@@ -422,23 +513,28 @@ impl Playbook {
         let tempdir = tempfile::tempdir()?;
         tracing::warn!("[PB-DBG] setup_system: tempdir={:?}", tempdir.path());
 
+        // The modules run inside the chroot, where the filesystem types of the partitions cannot be
+        // determined any more, so what is missing is probed here while the devices are still the
+        // ones of the live environment.
+        let mounts = with_fstypes(mounts).wrap_err("Failed to determine the filesystem types")?;
+
         tracing::warn!("[PB-DBG] setup_system: calling mounts_to_container()");
         // The target root is mounted first, so that the system deployed inside it can be located;
         // it stays mounted while the modules run and is unmounted after the container, which is
         // dropped first because it comes last.
         let _target_root = TargetRoot::mount(
             tempdir.path(),
-            mounts,
+            &mounts,
             self.encryption
                 .as_ref()
                 .map(|encryption| encryption.encryption_key.as_str()),
         )?;
-        let mut container = mounts_to_container(&tempdir, mounts)
+        let mut container = mounts_to_container(&tempdir, &mounts)
             .wrap_err("Failed to locate the deployed system")?;
         tracing::warn!("[PB-DBG] setup_system: container created, entering chroot...");
         tracing::warn!("[PB-DBG] setup_system: entering container.run()...");
         container
-            .run(|| self.inner_sys_setup(mounts))
+            .run(|| self.inner_sys_setup(&mounts))
             .wrap_err("Failed to enter the installed system")?
             .wrap_err("Failed to configure the installed system")?;
         tracing::warn!("[PB-DBG] setup_system: inner_sys_setup OK");
@@ -660,6 +756,54 @@ mod tests {
         disk::{manual::Manual, repart::Repart},
     };
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_lsblk_filesystem_type_ignores_the_surrounding_whitespace() {
+        assert_eq!(fstype_from_lsblk(b"btrfs\n").as_deref(), Some("btrfs"));
+        assert_eq!(fstype_from_lsblk(b"  ext4  \n").as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn a_device_without_a_filesystem_has_no_lsblk_filesystem_type() {
+        assert_eq!(fstype_from_lsblk(b""), None);
+        assert_eq!(fstype_from_lsblk(b"\n  \n"), None);
+    }
+
+    #[test]
+    fn a_declared_filesystem_type_is_not_probed() {
+        // Probing would run `lsblk` on a device that does not exist, which fails.
+        let mounts = Mounts(vec![Mount::new(
+            PathBuf::from("/dev/nonexistent-vda4"),
+            PathBuf::from("/"),
+            String::new(),
+            None,
+            None,
+            Some("btrfs".to_owned()),
+        )]);
+
+        let completed = with_fstypes(&mounts).unwrap();
+        assert_eq!(completed.0[0].fstype.as_deref(), Some("btrfs"));
+    }
+
+    #[test]
+    fn an_encrypted_mount_without_a_filesystem_type_must_be_decrypted_first() {
+        // `MAPPER_CACHE` holds no entry for this partition because nothing in this test opens it,
+        // so there is no mapper device to probe for the type.
+        let mounts = Mounts(vec![Mount::new(
+            PathBuf::from("/dev/nonexistent-encrypted-partition"),
+            PathBuf::from("/"),
+            String::new(),
+            Some(EncryptionOption::KeyFile),
+            None,
+            None,
+        )]);
+
+        let err = with_fstypes(&mounts).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has not been decrypted"),
+            "unexpected error: {err:#}"
+        );
+    }
 
     #[test]
     fn a_failure_is_preceded_by_its_phase() {

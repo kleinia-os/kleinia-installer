@@ -15,38 +15,33 @@ impl PostInstallModule for Fstab {
 
     fn run(&self, context: &Context) -> Result<()> {
         tracing::info!("Writing /etc/fstab...");
-        let fstab = generate_fstab(&context.mounts, Path::new(BY_FSTYPE_DIR))
-            .wrap_err("cannot generate fstab")?;
+        let fstab = generate_fstab(&context.mounts).wrap_err("cannot generate fstab")?;
         std::fs::create_dir_all("/etc/").wrap_err("cannot create /etc/")?;
         std::fs::write("/etc/fstab", fstab).wrap_err("cannot write to /etc/fstab")?;
         Ok(())
     }
 }
 
-/// The directory udev links every block device into, below the name of the filesystem it carries.
-const BY_FSTYPE_DIR: &str = "/dev/disk/by-fstype";
-
 /// Generate a /etc/fstab file from the DDI partition types
 ///
 /// The filesystem type of an entry is the one the disk provisioner read from the `Format=` of the
 /// partition's repart definition ([`Mount::fstype`]); for an encrypted partition that is the type
-/// of the filesystem inside the LUKS container. A mount that carries none, as a hand-made partition
-/// layout can, takes the type from `by_fstype`, the directory udev keeps one subdirectory per
-/// filesystem type in (see [`BY_FSTYPE_DIR`]).
+/// of the filesystem inside the LUKS container. A mount that carries none is a broken invariant:
+/// `Playbook::setup_system` fills in every missing type on the host, where the devices are
+/// visible and the tools to probe them exist, before it enters the chroot this module runs in.
 ///
-/// A mount table is never consulted. This runs inside the chroot of the installed system, and
-/// `/proc/mounts` there lists only the mounts that are reachable from the root of that chroot, under
-/// the names they have from it. The root of the chroot is a directory inside a btrfs volume, so the
-/// mount of that volume sits above the chroot root and does not appear in the table at all, neither
-/// under the mount point `/` nor under its device; only the partitions that are bind mounted into
-/// the deployment directory, such as `/boot` and the ESP, are visible. The type of the root
-/// filesystem therefore cannot be read from there, which is why the declaration is what is used.
+/// The type is never probed here, because this runs inside the chroot of the installed system:
+/// the root of that chroot is a directory inside a btrfs volume, so the mount of the volume sits
+/// above the chroot root and `/proc/mounts` there lists neither it nor its device, only the
+/// partitions that are bind mounted into the deployment such as `/boot` and the ESP. `lsblk` and
+/// `blkid` would have to be installed in the image to probe the superblock instead, which nothing
+/// guarantees, and the LUKS container of an encrypted partition would show as `crypto_LUKS`
+/// rather than as the filesystem inside it.
 ///
 /// # Errors
 ///
-/// Returns an error if a mount carries no filesystem type and its device is not linked under any
-/// type in `by_fstype`, or if an entry cannot be generated.
-pub fn generate_fstab(mounts: &Mounts, by_fstype: &Path) -> color_eyre::Result<String> {
+/// Returns an error if a mount carries no filesystem type, or if an entry cannot be generated.
+pub fn generate_fstab(mounts: &Mounts) -> color_eyre::Result<String> {
     let mut fstab = String::new();
 
     let mut partitions = mounts.0.iter().collect_vec();
@@ -73,55 +68,17 @@ pub fn generate_fstab(mounts: &Mounts, by_fstype: &Path) -> color_eyre::Result<S
     for mount in partitions {
         tracing::trace!(?mount.partition, "Processing partition");
 
-        let fstype = match &mount.fstype {
-            Some(fstype) => fstype.clone(),
-            None => fstype_of_device(&mount.partition, by_fstype)?,
-        };
-        let entry = fstab_entry(mount, &fstype)?;
+        let fstype = mount.fstype.as_deref().ok_or_else(|| {
+            eyre!(
+                "cannot determine the filesystem type of {}",
+                mount.partition.display()
+            )
+        })?;
+        let entry = fstab_entry(mount, fstype)?;
         writeln!(&mut fstab, "{entry}").unwrap();
     }
 
     Ok(fstab)
-}
-
-/// Look the filesystem type of `device` up in `by_fstype`.
-///
-/// udev links every block device below the name of the filesystem it carries, so the type is the
-/// name of the directory whose link resolves to `device`. The links are followed instead of the
-/// superblock being probed: that keeps the lookup independent of whether the filesystem is mounted,
-/// and it works inside the installed system, whose `/dev` is the one of the live environment.
-///
-/// # Errors
-///
-/// Returns an error if `device` cannot be resolved, `by_fstype` cannot be read, or no link in it
-/// points at `device`.
-fn fstype_of_device(device: &Path, by_fstype: &Path) -> Result<String> {
-    let resolved = device
-        .canonicalize()
-        .wrap_err_with(|| format!("cannot resolve the device {}", device.display()))?;
-
-    let types = std::fs::read_dir(by_fstype)
-        .wrap_err_with(|| format!("cannot read {}", by_fstype.display()))?;
-    for fstype in types {
-        let fstype = fstype?;
-        for link in std::fs::read_dir(fstype.path())? {
-            let link = link?;
-            // A type link can dangle while its device is being removed, which only means that it is
-            // not the one searched for.
-            if link
-                .path()
-                .canonicalize()
-                .is_ok_and(|target| target == resolved)
-            {
-                return Ok(fstype.file_name().to_string_lossy().into_owned());
-            }
-        }
-    }
-
-    Err(eyre!(
-        "cannot determine the filesystem type of {}",
-        device.display()
-    ))
 }
 
 /// Generate an FS Table entry for the partition,
@@ -257,104 +214,35 @@ mod tests {
         )
     }
 
-    /// A file standing in for a block device, so that a lookup only has paths to work with.
-    fn fake_device(dir: &Path, name: &str) -> PathBuf {
-        let device = dir.join(name);
-        std::fs::write(&device, "").unwrap();
-        device
-    }
-
-    /// The directory of type links of a test, as in `/dev/disk/by-fstype`.
-    fn type_links(dir: &Path) -> PathBuf {
-        let by_fstype = dir.join("by-fstype");
-        std::fs::create_dir_all(&by_fstype).unwrap();
-        by_fstype
-    }
-
-    /// Link `<by_fstype>/<fstype>/<name>` to `device`, the layout udev keeps for a device.
-    fn link_type(by_fstype: &Path, fstype: &str, name: &str, device: &Path) {
-        let type_dir = by_fstype.join(fstype);
-        std::fs::create_dir_all(&type_dir).unwrap();
-        std::os::unix::fs::symlink(device, type_dir.join(name)).unwrap();
-    }
-
     #[test]
-    fn the_filesystem_type_of_a_device_is_the_name_of_its_type_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = fake_device(dir.path(), "vda4");
-        let boot = fake_device(dir.path(), "vda3");
-        let by_fstype = type_links(dir.path());
-        link_type(&by_fstype, "btrfs", "vda4", &root);
-        link_type(&by_fstype, "ext4", "vda3", &boot);
+    fn generate_fstab_rejects_a_mount_without_a_filesystem_type() {
+        // The type is filled in on the host before the chroot is entered, so a mount that reaches
+        // this module without one means that step was skipped, not that the type is unknown.
+        let mounts = Mounts(vec![mount("/dev/nonexistent-vda4", "/", None)]);
 
-        assert_eq!(fstype_of_device(&root, &by_fstype).unwrap(), "btrfs");
-        assert_eq!(fstype_of_device(&boot, &by_fstype).unwrap(), "ext4");
-    }
-
-    #[test]
-    fn a_device_without_a_type_link_has_no_filesystem_type_to_find() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = fake_device(dir.path(), "vda4");
-        let boot = fake_device(dir.path(), "vda3");
-        let by_fstype = type_links(dir.path());
-        link_type(&by_fstype, "ext4", "vda3", &boot);
-
-        let err = fstype_of_device(&root, &by_fstype).unwrap_err();
+        let err = generate_fstab(&mounts).unwrap_err();
         let err = format!("{err:#}");
         assert!(
             err.contains("cannot determine the filesystem type of"),
             "unexpected error: {err}"
         );
         assert!(
-            err.contains("vda4"),
+            err.contains("/dev/nonexistent-vda4"),
             "the error does not name the device: {err}"
         );
     }
 
     #[test]
-    fn generate_fstab_takes_a_declared_filesystem_type_without_looking_it_up() {
+    fn generate_fstab_uses_the_declared_filesystem_type() {
         // `/dev/null` is a device lsblk accepts but has no UUID, so writing the entry fails on the
-        // UUID. The type is declared, so the directory of type links, which does not exist here, is
-        // never read: had the type been looked up, the error would complain about that instead.
+        // UUID: the declared type was used without anything being probed for it.
         let mut root = mount("/dev/null", "/", None);
         root.fstype = Some("btrfs".to_owned());
         let mounts = Mounts(vec![root]);
 
-        let err = generate_fstab(&mounts, Path::new("/nonexistent/readymade-test-by-fstype"))
-            .unwrap_err();
+        let err = generate_fstab(&mounts).unwrap_err();
         let err = format!("{err:#}");
         assert!(err.contains("can't find uuid"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn generate_fstab_takes_the_type_of_an_undeclared_mount_from_the_type_links() {
-        // The mount declares no type, so the type comes from the links. The entry then fails on the
-        // missing UUID of `/dev/null`, which means the lookup found the type.
-        let mounts = Mounts(vec![mount("/dev/null", "/", None)]);
-        let dir = tempfile::tempdir().unwrap();
-        let by_fstype = type_links(dir.path());
-        link_type(&by_fstype, "btrfs", "null", Path::new("/dev/null"));
-
-        let err = generate_fstab(&mounts, &by_fstype).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("can't find uuid"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[test]
-    fn generate_fstab_errors_on_a_partition_without_a_filesystem_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = fake_device(dir.path(), "vda5");
-        let mounts = Mounts(vec![mount(&data.display().to_string(), "/home", None)]);
-        let by_fstype = type_links(dir.path());
-
-        let err = generate_fstab(&mounts, &by_fstype).unwrap_err();
-        let err = format!("{err:#}");
-        assert!(
-            err.contains("cannot determine the filesystem type of"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
@@ -368,9 +256,8 @@ mod tests {
         );
         root.fstype = Some("btrfs".to_owned());
         let mounts = Mounts(vec![root]);
-        let dir = tempfile::tempdir().unwrap();
 
-        let err = generate_fstab(&mounts, dir.path()).unwrap_err();
+        let err = generate_fstab(&mounts).unwrap_err();
         let err = format!("{err:#}");
         assert!(err.contains("decrypted"), "unexpected error: {err}");
     }

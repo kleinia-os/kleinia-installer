@@ -36,8 +36,9 @@ pub struct Mount {
     /// Filesystem type of the partition (`btrfs`, `ext4`, `vfat`, …), or `None` if it is not known.
     ///
     /// The disk provisioner fills this in from the `Format=` of the partition's repart definition.
-    /// A custom partition layout can leave it out, and then the filesystem type has to be looked up
-    /// from the device itself.
+    /// A custom partition layout can leave it out, and `Playbook::setup_system` then probes the
+    /// device with `lsblk` in the live environment before it enters the chroot, where the type
+    /// cannot be determined any more.
     #[serde(default)]
     pub fstype: Option<String>,
     /// GPT Partition type (assume we only support GPT)
@@ -65,6 +66,13 @@ impl Mount {
             fstype,
             gpt_type: OnceCell::default(),
         }
+    }
+
+    /// This mount with `fstype` declared as its filesystem type.
+    #[must_use]
+    pub fn with_fstype<F: Into<String>>(mut self, fstype: F) -> Self {
+        self.fstype = Some(fstype.into());
+        self
     }
 
     fn mount(&self, root: &Path, passphrase: Option<&str>) -> Result<()> {
