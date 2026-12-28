@@ -15,14 +15,40 @@ impl PostInstallModule for Fstab {
 
     fn run(&self, context: &Context) -> Result<()> {
         tracing::info!("Writing /etc/fstab...");
-        let fstab = generate_fstab(&context.mounts).wrap_err("cannot generate fstab")?;
+        // This runs inside the chroot of the installed system, so its root is `/`.
+        let fstab =
+            generate_fstab(&context.mounts, Path::new("/")).wrap_err("cannot generate fstab")?;
         std::fs::create_dir_all("/etc/").wrap_err("cannot create /etc/")?;
         std::fs::write("/etc/fstab", fstab).wrap_err("cannot write to /etc/fstab")?;
         Ok(())
     }
 }
 
+/// Whether `root` is the tree of an ostree (or bootc) deployment.
+///
+/// A deployment of that kind carries the composefs marker `.ostree.cfs` at its root, and the
+/// ostree tools of its image at `/usr/lib/ostree`. Either one is enough to recognise it.
+#[must_use]
+pub fn is_ostree_deployment(root: &Path) -> bool {
+    // `symlink_metadata` rather than `exists`, so that a symlink which points outside of what is
+    // reachable from here still counts; the paths are markers, not something to read through.
+    std::fs::symlink_metadata(root.join(".ostree.cfs")).is_ok()
+        || std::fs::symlink_metadata(root.join("usr/lib/ostree")).is_ok()
+}
+
 /// Generate a /etc/fstab file from the DDI partition types
+///
+/// `root` is the root of the system the file is written for, which is `/` itself when this runs
+/// inside the chroot of the installation.
+///
+/// The mount whose mountpoint is `/` is left out when `root` is an ostree deployment
+/// ([`is_ostree_deployment`]): the bootloader writes the root device and its flags into the kernel
+/// command line (`root=UUID=… rootflags=…`), the initramfs mounts the root from there, and the
+/// deployment is then reached through a composefs image that is not reconfigured after it is
+/// mounted. A `/` entry would make `systemd-remount-fs.service` remount that root with the entry's
+/// options, which fails with `mount: /: fsconfig() failed: overlay: No changes allowed in
+/// reconfigure` and leaves the boot degraded on every start. `bootc install` writes no `/` entry
+/// for the same reason. A traditional deployment is mounted from fstab instead, so it keeps one.
 ///
 /// The filesystem type of an entry is the one the disk provisioner read from the `Format=` of the
 /// partition's repart definition ([`Mount::fstype`]); for an encrypted partition that is the type
@@ -41,8 +67,10 @@ impl PostInstallModule for Fstab {
 /// # Errors
 ///
 /// Returns an error if a mount carries no filesystem type, or if an entry cannot be generated.
-pub fn generate_fstab(mounts: &Mounts) -> color_eyre::Result<String> {
+pub fn generate_fstab(mounts: &Mounts, root: &Path) -> color_eyre::Result<String> {
     let mut fstab = String::new();
+
+    let ostree = is_ostree_deployment(root);
 
     let mut partitions = mounts.0.iter().collect_vec();
     // sort by mountpoint,
@@ -66,6 +94,13 @@ pub fn generate_fstab(mounts: &Mounts) -> color_eyre::Result<String> {
     tracing::trace!(?partitions, "Sorted partitions");
 
     for mount in partitions {
+        if ostree && mount.mountpoint == Path::new("/") {
+            tracing::debug!(
+                "Leaving the root mount out of fstab: the deployment mounts it from the kernel \
+                 command line"
+            );
+            continue;
+        }
         tracing::trace!(?mount.partition, "Processing partition");
 
         let fstype = mount.fstype.as_deref().ok_or_else(|| {
@@ -218,9 +253,10 @@ mod tests {
     fn generate_fstab_rejects_a_mount_without_a_filesystem_type() {
         // The type is filled in on the host before the chroot is entered, so a mount that reaches
         // this module without one means that step was skipped, not that the type is unknown.
+        let root = tempfile::tempdir().unwrap();
         let mounts = Mounts(vec![mount("/dev/nonexistent-vda4", "/", None)]);
 
-        let err = generate_fstab(&mounts).unwrap_err();
+        let err = generate_fstab(&mounts, root.path()).unwrap_err();
         let err = format!("{err:#}");
         assert!(
             err.contains("cannot determine the filesystem type of"),
@@ -236,19 +272,70 @@ mod tests {
     fn generate_fstab_uses_the_declared_filesystem_type() {
         // `/dev/null` is a device lsblk accepts but has no UUID, so writing the entry fails on the
         // UUID: the declared type was used without anything being probed for it.
+        let root_dir = tempfile::tempdir().unwrap();
         let mut root = mount("/dev/null", "/", None);
         root.fstype = Some("btrfs".to_owned());
         let mounts = Mounts(vec![root]);
 
-        let err = generate_fstab(&mounts).unwrap_err();
+        let err = generate_fstab(&mounts, root_dir.path()).unwrap_err();
         let err = format!("{err:#}");
         assert!(err.contains("can't find uuid"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn an_ostree_deployment_leaves_the_root_mount_out_of_fstab() {
+        // The only mount names a device that has no UUID, so an entry for it cannot be written: the
+        // call succeeds because the root entry is skipped, and fails on a deployment that takes
+        // its root from fstab.
+        let mut root = mount("/dev/null", "/", None);
+        root.fstype = Some("btrfs".to_owned());
+        let mounts = Mounts(vec![root]);
+
+        let deployment = tempfile::tempdir().unwrap();
+        std::fs::write(deployment.path().join(".ostree.cfs"), b"").unwrap();
+        let fstab = generate_fstab(&mounts, deployment.path()).unwrap();
+        assert!(fstab.is_empty(), "unexpected fstab: {fstab}");
+
+        let traditional = tempfile::tempdir().unwrap();
+        let err = generate_fstab(&mounts, traditional.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("can't find uuid"),
+            "the root entry was not written for a traditional deployment: {err:#}"
+        );
+    }
+
+    #[test]
+    fn a_root_with_the_ostree_tools_is_a_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_ostree_deployment(dir.path()));
+        std::fs::create_dir_all(dir.path().join("usr/lib/ostree")).unwrap();
+        assert!(is_ostree_deployment(dir.path()));
+    }
+
+    #[test]
+    fn the_composefs_marker_makes_a_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".ostree.cfs"), b"").unwrap();
+        assert!(is_ostree_deployment(dir.path()));
+    }
+
+    #[test]
+    fn a_linked_ostree_directory_makes_a_deployment() {
+        // `usr/lib/ostree` is a symlink into the sysroot in some layouts, and the marker is checked
+        // as a path of its own: `exists` would follow the link and miss a target that is not
+        // reachable from here.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("usr/lib")).unwrap();
+        std::os::unix::fs::symlink("../../sysroot/ostree", dir.path().join("usr/lib/ostree"))
+            .unwrap();
+        assert!(is_ostree_deployment(dir.path()));
     }
 
     #[test]
     fn an_encrypted_partition_without_a_mapper_device_is_an_error() {
         // `MAPPER_CACHE` holds no entry for this partition because nothing in this test opens it,
         // so its decrypted device is unknown and its entry cannot be written.
+        let dir = tempfile::tempdir().unwrap();
         let mut root = mount(
             "/dev/nonexistent-encrypted-partition",
             "/",
@@ -257,7 +344,7 @@ mod tests {
         root.fstype = Some("btrfs".to_owned());
         let mounts = Mounts(vec![root]);
 
-        let err = generate_fstab(&mounts).unwrap_err();
+        let err = generate_fstab(&mounts, dir.path()).unwrap_err();
         let err = format!("{err:#}");
         assert!(err.contains("decrypted"), "unexpected error: {err}");
     }
