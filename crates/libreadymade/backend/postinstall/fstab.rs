@@ -127,7 +127,7 @@ pub fn fstab_entry(mount: &Mount, fstype: &str) -> color_eyre::Result<String> {
 
     // let uuid = self.uuid.to_string();
     // Check if the disk is encrypted
-    let is_encrypted = crate::backend::mounts::is_luks(&mount.partition);
+    let is_encrypted = crate::backend::mounts::is_luks(&mount.partition)?;
     let uuid_string = if is_encrypted {
         tracing::trace!("Partition is encrypted");
         // We're gonna do what's called a pro gamer move.
@@ -202,4 +202,26 @@ pub fn fstab_entry(mount: &Mount, fstype: &str) -> color_eyre::Result<String> {
         "{uuid_string}\t{}\t{fs_fmt_str}\t{mount_opts}\t{dump}\t{pass}",
         mount.mountpoint.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_fstab_errors_on_a_mount_point_that_is_not_mounted() {
+        let mounts = Mounts(vec![Mount::new(
+            PathBuf::from("/dev/nonexistent-partition"),
+            PathBuf::from("/readymade-test-not-mounted"),
+            String::new(),
+            None,
+            None,
+        )]);
+
+        let err = generate_fstab(&mounts).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not mounted"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

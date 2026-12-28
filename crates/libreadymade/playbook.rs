@@ -211,8 +211,7 @@ impl Playbook {
 
             report_phase(Phase::System);
             tracing::warn!("[PB-DBG] step3: setup_system()");
-            if let Err(e) = self.setup_system(&mounts) { tracing::warn!("[PB-DBG] step3 err: {:?}, continuing", e); }
-            // postinstall errors and panics are non-fatal for 0.1
+            self.setup_system(&mounts)?;
             tracing::warn!("[PB-DBG] step3 done");
 
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
@@ -233,10 +232,18 @@ impl Playbook {
         tracing::warn!("[PB-DBG] setup_system: creating lockfile");
         let lockfile_path = "/var/run/readymade-setup.lock";
         std::fs::write(lockfile_path, b"")?;
+        // The lock file tells `inner_sys_setup` that it runs inside the target system, so it has to
+        // go away on every way out of this function, including the failure paths: a leftover lock
+        // makes the next installation bail out with the safety check in `inner_sys_setup`.
+        scopeguard::defer! {
+            if let Err(e) = std::fs::remove_file(lockfile_path) {
+                tracing::warn!("Failed to remove the setup lock file at {lockfile_path}: {e}");
+            }
+        }
 
         tracing::warn!("[PB-DBG] setup_system: creating tempdir");
         let tempdir = tempfile::tempdir()?;
-        tracing::warn!("[PB-DBG] setup_system: tempdir={:?}", tempdir.path());;
+        tracing::warn!("[PB-DBG] setup_system: tempdir={:?}", tempdir.path());
 
         // XXX: This is a bit hacky, but this function should be called before output.generate_fstab() for
         // the fstab generator to be correct, IF we're using encryption
@@ -248,29 +255,11 @@ impl Playbook {
         // let fstab = mounts.generate_fstab()?;
         // tiffin will run `nix::unistd::chdir("/")` when entering the container, so we can use `sysroot as above`
         tracing::warn!("[PB-DBG] setup_system: entering container.run()...");
-        let container_result = container.run(|| self.inner_sys_setup(mounts));
-        tracing::warn!("[PB-DBG] setup_system: container.run() returned {:?}", container_result.is_ok());
-        match container_result {
-            Ok(inner) => {
-                match inner {
-                    Ok(()) => tracing::warn!("[PB-DBG] setup_system: inner_sys_setup OK"),
-                    Err(e) => {
-                        tracing::warn!("[PB-DBG] setup_system: inner_sys_setup FAILED: {:?}", e);
-                        // Don't propagate postinstall errors - system is already installed
-                        tracing::warn!("[PB-DBG] setup_system: continuing despite postinstall error");
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!("[PB-DBG] setup_system: container.run FAILED: {:?}", e);
-                // Don't propagate container errors either
-                tracing::warn!("[PB-DBG] setup_system: continuing despite container error");
-            }
-        }
-
-        // Let's remove the lockfile now that we're done
-        std::fs::remove_file(lockfile_path)
-            .wrap_err("Failed to remove setup lock file after installation")?;
+        container
+            .run(|| self.inner_sys_setup(mounts))
+            .wrap_err("Failed to enter the installed system")?
+            .wrap_err("Failed to configure the installed system")?;
+        tracing::warn!("[PB-DBG] setup_system: inner_sys_setup OK");
 
         Ok(())
     }
@@ -363,7 +352,10 @@ impl Playbook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::provisioners::{DiskProvisioner, disk::repart::Repart};
+    use crate::backend::provisioners::{
+        DiskProvisioner,
+        disk::{manual::Manual, repart::Repart},
+    };
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -385,6 +377,36 @@ mod tests {
             [PlaybookProgress::Phase(Phase::Disk)]
         ));
         assert_eq!(playbook.phases(), [Phase::Disk, Phase::System]);
+    }
+
+    #[test]
+    fn a_system_setup_failure_fails_the_playbook() {
+        // `setup_system` writes its lock file into /var/run, which only root can do. That write is
+        // the failure propagated here; as root the playbook would continue into a real chroot, so
+        // there is nothing to check.
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+
+        let playbook = Playbook {
+            destination_disk: "/nonexistent/disk".into(),
+            encryption: None,
+            disk_provisioner: DiskProvisioner::Manual(Manual {
+                mounts: Mounts(vec![]),
+            }),
+            filesystem_provisioner: None,
+            postinstall: vec![],
+        };
+        let (tx, rx) = Playbook::channel();
+        assert!(playbook.play(tx).is_err(), "the playbook succeeded");
+        let progress = rx.into_iter().collect_vec();
+        assert!(
+            matches!(
+                progress.last(),
+                Some(PlaybookProgress::Phase(Phase::System))
+            ),
+            "the failure was not reported in the system phase: {progress:?}"
+        );
     }
 
     #[test]

@@ -102,7 +102,10 @@ impl Mount {
                 let stderr = String::from_utf8_lossy(&o.stderr);
                 return Err(eyre!(
                     "mount {:?} -> {:?} failed: {} (options: {:?})",
-                    source_str, target_str, stderr, self.options
+                    source_str,
+                    target_str,
+                    stderr,
+                    self.options
                 ));
             }
             Err(e) => return Err(eyre!("failed to spawn mount: {}", e)),
@@ -361,27 +364,41 @@ pub struct CryptData {
 
 /// Check whether `node` is a LUKS device.
 ///
-/// # Panics
+/// `cryptsetup isLuks` reports "not a LUKS device" with exit status 1, which maps to `false`; any
+/// other non-zero status (or none at all, such as a missing `cryptsetup`) means the check itself
+/// failed and is returned as an error instead of being reported as a plain partition.
 ///
-/// Panics if `cryptsetup` cannot be run.
-#[must_use]
-pub fn is_luks(node: &Path) -> bool {
-    match Command::new("cryptsetup")
+/// # Errors
+///
+/// Returns an error if `cryptsetup` cannot be run or exits with a status other than 0 or 1.
+pub fn is_luks(node: &Path) -> Result<bool> {
+    is_luks_with(Path::new("cryptsetup"), node)
+}
+
+/// [`is_luks`], with the binary to run given explicitly.
+fn is_luks_with(cryptsetup: &Path, node: &Path) -> Result<bool> {
+    let output = Command::new(cryptsetup)
         .arg("isLuks")
         .arg(node)
-        .status()
-    {
-        Ok(status) => status.success(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!("cryptsetup not found, assuming partition is not LUKS");
-            false
-        }
-        Err(e) => {
-            tracing::warn!("cryptsetup failed: {:?}, assuming not LUKS", e);
-            false
-        }
+        .output()
+        .wrap_err_with(|| {
+            format!(
+                "Failed to run {} isLuks on {}",
+                cryptsetup.display(),
+                node.display()
+            )
+        })?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        code => Err(eyre!(
+            "cryptsetup isLuks on {} exited with {code:?}: {}",
+            node.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
     }
 }
+
 fn cryptsetup_luks_uuid(node: &Path) -> Result<String, color_eyre::eyre::Error> {
     let cmd = Command::new("cryptsetup")
         .arg("luksUUID")
@@ -396,33 +413,53 @@ fn cryptsetup_luks_uuid(node: &Path) -> Result<String, color_eyre::eyre::Error> 
     Ok(String::from_utf8_lossy(&cmd.stdout).trim().to_owned())
 }
 
-#[allow(clippy::unwrap_in_result)]
 /// Generate the crypttab and kernel cmdline options for the LUKS partitions in `mounts`, or
 /// `None` if there are none.
 ///
 /// # Errors
 ///
-/// Returns an error if writing the crypttab entries fails.
-///
-/// # Panics
-///
-/// Panics if a LUKS partition's UUID cannot be obtained, or it has no label.
+/// Returns an error if a partition's LUKS state or UUID cannot be determined, a LUKS partition has
+/// no label, or writing the crypttab entries fails.
 pub fn generate_cryptdata(mounts: &Mounts) -> Result<Option<CryptData>, color_eyre::eyre::Error> {
+    let mut luks_partitions = Vec::new();
+    for part in &mounts.0 {
+        if is_luks(&part.partition)? {
+            luks_partitions.push(part);
+        }
+    }
+    if luks_partitions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(cryptdata_for(&luks_partitions)?))
+}
+
+/// Build the crypttab and kernel command line options for `partitions`, all of which must be LUKS
+/// partitions.
+///
+/// # Errors
+///
+/// Returns an error if a partition has no label, its UUID cannot be determined, or writing the
+/// crypttab entries fails.
+fn cryptdata_for(partitions: &[&Mount]) -> Result<CryptData> {
     // NOTE: https://www.man7.org/linux/man-pages/man5/crypttab.5.html
     let mut crypttab = String::new();
     let mut cmdline_opts = vec![];
 
-    let luks_partitions = mounts.0.iter().filter(|part| is_luks(&part.partition));
-
     let mut is_tpm = false;
 
-    let has_luks = luks_partitions.clone().count() > 0;
-    for part in luks_partitions {
-        let uuid = cryptsetup_luks_uuid(&part.partition).expect("Failed to get LUKS UUID");
-        let label = part
-            .label
-            .as_ref()
-            .expect("LUKS partition must have a label");
+    for part in partitions {
+        // The label is what the LUKS mapper device and the `rd.luks.name=` kernel argument are
+        // named after, so an unlabelled partition would install a system that cannot be unlocked.
+        let label = part.label.as_deref().ok_or_eyre(format!(
+            "The LUKS partition {} has no Label= in its repart definition",
+            part.partition.display()
+        ))?;
+        let uuid = cryptsetup_luks_uuid(&part.partition).wrap_err_with(|| {
+            format!(
+                "Failed to get the LUKS UUID of {}",
+                part.partition.display()
+            )
+        })?;
 
         let mut extra_opts = String::new();
 
@@ -450,9 +487,48 @@ pub fn generate_cryptdata(mounts: &Mounts) -> Result<Option<CryptData>, color_ey
         cmdline_opts.push("rd.luks.options=tpm2-device=auto".to_owned());
     }
 
-    Ok(has_luks.then_some(CryptData {
+    Ok(CryptData {
         crypttab,
         cmdline_opts,
         tpm: is_tpm,
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_luks_reports_a_missing_cryptsetup_as_an_error() {
+        let err =
+            is_luks_with(Path::new("/nonexistent/cryptsetup"), Path::new("/dev/null")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to run"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn is_luks_maps_the_cryptsetup_exit_status_to_luks_or_not() {
+        // `cryptsetup isLuks` exits with 0 for a LUKS device and 1 for anything else.
+        assert!(is_luks_with(Path::new("/bin/true"), Path::new("/dev/null")).unwrap());
+        assert!(!is_luks_with(Path::new("/bin/false"), Path::new("/dev/null")).unwrap());
+    }
+
+    #[test]
+    fn generate_cryptdata_rejects_a_luks_partition_without_a_label() {
+        let mount = Mount::new(
+            PathBuf::from("/dev/nonexistent-luks-partition"),
+            PathBuf::from("/"),
+            String::new(),
+            Some(EncryptionOption::KeyFile),
+            None,
+        );
+
+        let err = cryptdata_for(&[&mount]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has no Label="),
+            "unexpected error: {err:#}"
+        );
+    }
 }

@@ -29,7 +29,11 @@ impl Bootc {
 
         tracing::info!(imgref=?self.imgref, "running bootc install to-filesystem");
 
-        tracing::warn!("[KLEINIA-DEBUG] bootc_copy: imgref={}, target={:?}", imgref, target_root);
+        tracing::warn!(
+            "[KLEINIA-DEBUG] bootc_copy: imgref={}, target={:?}",
+            imgref,
+            target_root
+        );
         let bootc_result = std::process::Command::new("bootc")
             .args(["install", "to-filesystem", "--source-imgref", imgref])
             .args(
@@ -58,6 +62,26 @@ impl Bootc {
             }
         }
 
+        Ok(())
+    }
+
+    /// Bind `dir` onto itself, so that `bootc` sees it as a mount point of the target root.
+    ///
+    /// `bootc install to-filesystem` requires every directory of the target root to be a mount
+    /// point, and a directory it cannot bind is one the installation cannot continue without.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `mount --bind` cannot be run or exits unsuccessfully.
+    fn self_bind(dir: &Path) -> Result<()> {
+        let dir = dir.to_str().unwrap_or_default();
+        let status = std::process::Command::new("mount")
+            .args(["--bind", dir, dir])
+            .status()
+            .wrap_err_with(|| format!("Failed to run `mount --bind {dir}`"))?;
+        if !status.success() {
+            bail!("`mount --bind {dir}` failed with {:?}", status.code());
+        }
         Ok(())
     }
 
@@ -95,7 +119,10 @@ impl FileSystemProvisionerModule for Bootc {
                 .map(|e| e.encryption_key.as_str()),
         )?;
 
-        tracing::warn!("[KLEINIA-DEBUG] bootc run() started, tmproot={:?}", bootc_rootfs_mountpoint);
+        tracing::warn!(
+            "[KLEINIA-DEBUG] bootc run() started, tmproot={:?}",
+            bootc_rootfs_mountpoint
+        );
         tracing::warn!("[KLEINIA-DEBUG] mounts: {:?}", sorted_mounts);
 
         // Live env workaround: /var/tmp is on a tiny tmpfs; redirect it to
@@ -103,7 +130,10 @@ impl FileSystemProvisionerModule for Bootc {
         let scratch = bootc_rootfs_mountpoint.join("var/tmp");
         std::fs::create_dir_all(&scratch)?;
         let scratch_str = scratch.to_str().unwrap_or_default();
-        tracing::warn!("[KLEINIA-DEBUG] var/tmp redirect: mount --bind {} /var/tmp", scratch_str);
+        tracing::warn!(
+            "[KLEINIA-DEBUG] var/tmp redirect: mount --bind {} /var/tmp",
+            scratch_str
+        );
         let vt_status = std::process::Command::new("mount")
             .args(["--bind", scratch_str, "/var/tmp"])
             .status();
@@ -113,7 +143,10 @@ impl FileSystemProvisionerModule for Bootc {
         let devdir = bootc_rootfs_mountpoint.join("dev");
         std::fs::create_dir_all(&devdir)?;
         let devdir_str = devdir.to_str().unwrap_or_default();
-        tracing::warn!("[KLEINIA-DEBUG] /dev bind: mount --rbind /dev {}", devdir_str);
+        tracing::warn!(
+            "[KLEINIA-DEBUG] /dev bind: mount --rbind /dev {}",
+            devdir_str
+        );
         let dev_status = std::process::Command::new("mount")
             .args(["--rbind", "/dev", devdir_str])
             .status();
@@ -128,36 +161,50 @@ impl FileSystemProvisionerModule for Bootc {
         let slave_status = std::process::Command::new("mount")
             .args(["--make-rslave", devdir_str])
             .status();
-        tracing::warn!("[KLEINIA-DEBUG] /dev make-rslave result: {:?}", slave_status);
+        tracing::warn!(
+            "[KLEINIA-DEBUG] /dev make-rslave result: {:?}",
+            slave_status
+        );
         if !slave_status.map_or(true, |s| s.success()) {
-            bail!("mount --make-rslave {} failed — refusing to continue without propagation isolation", devdir_str);
+            bail!(
+                "mount --make-rslave {} failed — refusing to continue without propagation isolation",
+                devdir_str
+            );
         }
 
         // List what's in the target root
         tracing::warn!("[KLEINIA-DEBUG] target root contents:");
         if let Ok(entries) = std::fs::read_dir(bootc_rootfs_mountpoint) {
             for e in entries.filter_map(|e| e.ok()) {
-                tracing::warn!("[KLEINIA-DEBUG]   {:?} (dir={})", e.file_name(), e.file_type().map(|t| t.is_dir()).unwrap_or(false));
+                tracing::warn!(
+                    "[KLEINIA-DEBUG]   {:?} (dir={})",
+                    e.file_name(),
+                    e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                );
             }
         }
-        tracing::warn!("[KLEINIA-DEBUG] df of /var/tmp: {:?}", std::process::Command::new("df").arg("-h").arg("/var/tmp").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
+        tracing::warn!(
+            "[KLEINIA-DEBUG] df of /var/tmp: {:?}",
+            std::process::Command::new("df")
+                .arg("-h")
+                .arg("/var/tmp")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        );
 
         tracing::warn!("[KLEINIA-DEBUG] calling bootc_copy now...");
-                // Self-bind non-mountpoint dirs (bootc requires only mount points)
+        // Self-bind non-mountpoint dirs (bootc requires only mount points)
         tracing::warn!("[KLEINIA-DEBUG] self-binding non-mountpoint dirs...");
         if let Ok(entries) = std::fs::read_dir(bootc_rootfs_mountpoint) {
             for entry in entries.filter_map(|e| e.ok()) {
                 let path = entry.path();
                 if path.is_dir() {
-                    let path_str = path.to_str().unwrap_or_default();
-                    let _ = std::process::Command::new("mount")
-                        .args(["--bind", path_str, path_str])
-                        .status();
+                    Self::self_bind(&path)?;
                 }
             }
         }
 
-self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
+        self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
         tracing::warn!("[KLEINIA-DEBUG] bootc_copy returned OK");
 
         // Undo /var/tmp redirect
@@ -168,7 +215,10 @@ self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
 
         tracing::warn!("[KLEINIA-DEBUG] unmounting all");
         if let Err(e) = mounts.umount_all(bootc_rootfs_mountpoint) {
-            tracing::warn!("[KLEINIA-DEBUG] umount_all failed: {:?}, using lazy umount", e);
+            tracing::warn!(
+                "[KLEINIA-DEBUG] umount_all failed: {:?}, using lazy umount",
+                e
+            );
             let root_str = bootc_rootfs_mountpoint.to_str().unwrap_or_default();
             let _ = std::process::Command::new("umount")
                 .args(["-R", "-l", root_str])
