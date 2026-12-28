@@ -9,9 +9,77 @@ use std::time::{Duration, Instant};
 
 const PULSE_INTERVAL: Duration = Duration::from_millis(400);
 
+/// The checks the pre-flight phase runs, in the order the backend reports them.
+///
+/// The backend names each check in the outcome it reports; listing the names here as well lets
+/// the interface show the ones that are still to come. A check the interface does not know about
+/// is added to the list when the backend reports it, under the name the backend gave it.
+const PREFLIGHT_CHECKS: [&str; 8] = [
+    "tools",
+    "image",
+    "image-layout",
+    "definitions",
+    "encryption",
+    "disk",
+    "space",
+    "environment",
+];
+
+/// One check of the pre-flight phase.
+struct Check {
+    /// The name of the check, as the backend reports it.
+    id: String,
+    /// The outcome the backend reported, or `None` while it has not run the check yet.
+    passed: Option<bool>,
+    /// What the check found. The backend writes it in English, so it is shown as it is.
+    detail: Option<String>,
+}
+
+/// The checks of the pre-flight phase, in the order the interface lists them.
+#[derive(Default)]
+struct Checks(Vec<Check>);
+
+impl Checks {
+    /// The checks the backend is expected to report, none of which has run yet.
+    fn planned() -> Self {
+        Self(
+            PREFLIGHT_CHECKS
+                .iter()
+                .map(|&id| Check {
+                    id: id.to_owned(),
+                    passed: None,
+                    detail: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Record the outcome of the check `id`, adding it to the list when the backend reports a check
+    /// the interface did not expect.
+    fn report(&mut self, id: String, passed: bool, detail: Option<String>) {
+        match self.0.iter_mut().find(|check| check.id == id) {
+            Some(check) => {
+                check.passed = Some(passed);
+                check.detail = detail;
+            }
+            None => self.0.push(Check {
+                id,
+                passed: Some(passed),
+                detail,
+            }),
+        }
+    }
+
+    fn all(&self) -> &[Check] {
+        &self.0
+    }
+}
+
 pub struct InstallationPage {
     /// The phases that will run, in order. Empty until the playbook has been built.
     plan: Vec<Phase>,
+    /// The checks of the pre-flight phase and what each of them found so far.
+    checks: Checks,
     current: Option<Phase>,
     /// What the current phase is doing, if the backend says so.
     detail: Option<String>,
@@ -122,6 +190,7 @@ impl Component for InstallationPage {
     ) -> ComponentParts<Self> {
         let model = Self {
             plan: vec![],
+            checks: Checks::default(),
             current: None,
             detail: None,
             started: Instant::now(),
@@ -140,6 +209,7 @@ impl Component for InstallationPage {
         match message {
             InstallationPageMsg::Start(request) => {
                 self.plan = vec![];
+                self.checks = Checks::planned();
                 self.current = None;
                 self.detail = None;
                 self.started = Instant::now();
@@ -161,6 +231,9 @@ impl Component for InstallationPage {
                 self.plan = plan;
                 self.show_phases();
             }
+            InstallationPageMsg::Event(InstallEvent::Check { id, passed, detail }) => {
+                self.show_check(id, passed, detail)
+            }
             InstallationPageMsg::Event(InstallEvent::Progress(progress)) => match progress {
                 PlaybookProgress::Phase(phase) => {
                     self.current = Some(phase);
@@ -173,6 +246,11 @@ impl Component for InstallationPage {
                 }
                 PlaybookProgress::Stage(stage) | PlaybookProgress::StageProgress(stage) => {
                     self.detail = Some(translate_stage(stage));
+                }
+                // `install` reports the checks as `InstallEvent::Check`; one that arrives with
+                // the rest of the progress says the same thing and is shown the same way
+                PlaybookProgress::Check { id, passed, detail } => {
+                    self.show_check(id, passed, detail)
                 }
                 PlaybookProgress::PostModule(module, index, total) => {
                     let index = index.saturating_add(1);
@@ -205,18 +283,26 @@ impl InstallationPage {
     fn caption(&self) -> String {
         self.detail.clone().unwrap_or_else(|| match self.current {
             None | Some(Phase::Disk | Phase::Files) => t!("page-installation-hint"),
+            Some(Phase::Preflight) => t!("page-installation-hint-preflight"),
             Some(Phase::System | Phase::Cleanup) => String::new(),
         })
     }
 
     fn phase_name(&self, phase: Phase) -> String {
         match phase {
+            Phase::Preflight => t!("phase-preflight"),
             Phase::Disk if self.plan.contains(&Phase::Files) => t!("phase-disk"),
             Phase::Disk => t!("phase-disk-and-files"),
             Phase::Files => t!("phase-files"),
             Phase::System => t!("phase-system"),
             Phase::Cleanup => t!("phase-cleanup"),
         }
+    }
+
+    /// Show the outcome of one check of the pre-flight phase.
+    fn show_check(&mut self, id: String, passed: bool, detail: Option<String>) {
+        self.checks.report(id, passed, detail);
+        self.show_phases();
     }
 
     fn show_phases(&self) {
@@ -260,7 +346,95 @@ impl InstallationPage {
             row.append(&indicator);
             row.append(&gtk::Label::new(Some(&self.phase_name(phase))));
             self.phases.append(&row);
+            // the checks are only of interest while they run: they are listed under the step that
+            // is doing them, and the next phase redraws the steps without them
+            if Some(index) == current && phase == Phase::Preflight {
+                self.show_checks();
+            }
         }
+    }
+
+    /// List the checks of the pre-flight phase under its step, each with what it found.
+    fn show_checks(&self) {
+        let list = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_start(28)
+            .build();
+        for check in self.checks.all() {
+            let state = match check.passed {
+                None => t!("check-pending"),
+                Some(true) => t!("check-passed"),
+                Some(false) => t!("check-failed"),
+            };
+            let indicator = match check.passed {
+                None => gtk::Image::builder()
+                    .css_classes(["waiting"])
+                    .pixel_size(11)
+                    .valign(gtk::Align::Center)
+                    .build()
+                    .upcast::<gtk::Widget>(),
+                Some(true) => gtk::Image::from_icon_name("object-select-symbolic").upcast(),
+                Some(false) => gtk::Image::from_icon_name("dialog-error-symbolic").upcast(),
+            };
+            indicator.update_property(&[gtk::accessible::Property::Label(&state)]);
+            let row = gtk::Box::builder()
+                .css_classes(["phase"])
+                .spacing(12)
+                .build();
+            match check.passed {
+                None => {}
+                Some(true) => row.add_css_class("done"),
+                // the check that stopped the installation is what the user is looking for
+                Some(false) => row.add_css_class("active"),
+            }
+            let text = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+            text.append(
+                &gtk::Label::builder()
+                    .label(check_title(&check.id))
+                    .xalign(0.0)
+                    .build(),
+            );
+            // what a check that passed found is of no use to the user, and a check that has not run
+            // has nothing to say yet
+            if check.passed == Some(false)
+                && let Some(detail) = &check.detail
+            {
+                text.append(
+                    &gtk::Label::builder()
+                        .css_classes(["caption", "monospace", "dim-label"])
+                        .label(detail)
+                        .xalign(0.0)
+                        .wrap(true)
+                        .max_width_chars(64)
+                        .build(),
+                );
+            }
+            row.append(&indicator);
+            row.append(&text);
+            list.append(&row);
+        }
+        self.phases.append(&list);
+    }
+}
+
+/// The title of one check of the pre-flight phase. A check without a translation is shown under the
+/// name the backend gave it.
+fn check_title(id: &str) -> String {
+    match id {
+        "tools" => t!("check-tools"),
+        "image" => t!("check-image"),
+        "image-layout" => t!("check-image-layout"),
+        "definitions" => t!("check-definitions"),
+        "encryption" => t!("check-encryption"),
+        "disk" => t!("check-disk"),
+        "space" => t!("check-space"),
+        "environment" => t!("check-environment"),
+        _ => id.to_owned(),
     }
 }
 
@@ -313,6 +487,48 @@ fn format_elapsed(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found<'a>(checks: &'a Checks, id: &str) -> &'a Check {
+        checks
+            .all()
+            .iter()
+            .find(|check| check.id == id)
+            .expect("the check is part of the list")
+    }
+
+    #[test]
+    fn a_check_keeps_the_outcome_that_was_reported_for_it() {
+        let mut checks = Checks::planned();
+        assert_eq!(checks.all().len(), PREFLIGHT_CHECKS.len());
+        assert!(checks.all().iter().all(|check| check.passed.is_none()));
+
+        checks.report(
+            "image".to_owned(),
+            false,
+            Some("the copy source /mnt/live-base does not exist".to_owned()),
+        );
+        assert_eq!(found(&checks, "image").passed, Some(false));
+        assert_eq!(
+            found(&checks, "image").detail.as_deref(),
+            Some("the copy source /mnt/live-base does not exist")
+        );
+
+        // reporting the same check again replaces its outcome rather than adding a row
+        checks.report("image".to_owned(), true, None);
+        assert_eq!(checks.all().len(), PREFLIGHT_CHECKS.len());
+        assert_eq!(found(&checks, "image").passed, Some(true));
+        assert_eq!(found(&checks, "image").detail, None);
+    }
+
+    #[test]
+    fn a_check_the_interface_does_not_know_is_listed_after_the_known_ones() {
+        let mut checks = Checks::planned();
+        checks.report("future-check".to_owned(), true, None);
+        assert_eq!(checks.all().len(), PREFLIGHT_CHECKS.len() + 1);
+        let last = checks.all().last().unwrap();
+        assert_eq!(last.id, "future-check");
+        assert_eq!(last.passed, Some(true));
+    }
 
     #[test]
     fn elapsed_time_is_readable() {

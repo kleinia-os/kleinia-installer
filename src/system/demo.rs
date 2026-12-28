@@ -1,8 +1,8 @@
 //! Canned answers for designing and testing the interface. Nothing here touches the system.
 //!
 //! `READYMADE_DEMO` selects a scenario: `ok` (the default), `scan`, `scan-failed`, `no-disk`,
-//! `busy`, `open`, `unmount-failed`, `efi`, `fail`, `refused` or `bios`. `READYMADE_DEMO_STEP_MS` sets how
-//! long each installation phase takes.
+//! `busy`, `open`, `unmount-failed`, `efi`, `preflight`, `fail`, `refused` or `bios`.
+//! `READYMADE_DEMO_STEP_MS` sets how long each installation phase takes.
 
 use super::{
     DiskProblem, FailurePoint, InstallEvent, InstallFailure, InstallRequest, MountedAt, Partition,
@@ -21,6 +21,37 @@ use std::{
 };
 
 static UNMOUNTED: AtomicBool = AtomicBool::new(false);
+
+/// The checks the pre-flight phase runs, with the note each of them leaves behind. The demo
+/// reports them in this order.
+const CHECKS: [(&str, &str); 8] = [
+    (
+        "tools",
+        "the installer has every program the installation calls",
+    ),
+    ("image", "the system image is 8.4 GiB"),
+    (
+        "image-layout",
+        "the system image has an /etc directory and every program the installed system is configured with",
+    ),
+    (
+        "definitions",
+        "the partition definitions hold exactly one root and one ESP partition",
+    ),
+    ("encryption", "the installation does not encrypt"),
+    ("disk", "/dev/demob is a whole disk of 465.8 GiB"),
+    ("space", "the installation needs 12.6 GiB of the 465.8 GiB"),
+    (
+        "environment",
+        "/tmp and /run hold enough space and the machine has 16.0 GiB of memory",
+    ),
+];
+
+/// The check the `preflight` scenario fails on, and what the demo says it found.
+const FAILING_CHECK: (&str, &str) = (
+    "image-layout",
+    "the image does not hold dracut (for the Dracut module), which the post-installation modules call inside the installed system",
+);
 
 fn scenario() -> String {
     std::env::var("READYMADE_DEMO").unwrap_or_else(|_| "ok".to_owned())
@@ -130,7 +161,13 @@ pub fn install(
     _request: &InstallRequest,
     on_event: impl Fn(InstallEvent) + Send + 'static,
 ) -> Result<(), InstallFailure> {
-    let phases = vec![Phase::Disk, Phase::Files, Phase::System, Phase::Cleanup];
+    let phases = vec![
+        Phase::Preflight,
+        Phase::Disk,
+        Phase::Files,
+        Phase::System,
+        Phase::Cleanup,
+    ];
     if scenario() == "refused" {
         return Err(InstallFailure {
             point: FailurePoint::NotStarted,
@@ -140,6 +177,28 @@ pub fn install(
     on_event(InstallEvent::Plan(phases.clone()));
     for phase in phases {
         on_event(InstallEvent::Progress(PlaybookProgress::Phase(phase)));
+        if phase == Phase::Preflight {
+            let failure = (scenario() == "preflight").then_some(FAILING_CHECK);
+            // the checks run one after the other, so the time of the phase is spread over them
+            let tick = step() / CHECKS.len() as u32;
+            for (id, note) in CHECKS {
+                let failed = failure.is_some_and(|(failed_id, _)| failed_id == id);
+                on_event(InstallEvent::Check {
+                    id: id.to_owned(),
+                    passed: !failed,
+                    detail: Some(if failed { FAILING_CHECK.1 } else { note }.to_owned()),
+                });
+                sleep(tick);
+            }
+            if let Some((id, detail)) = failure {
+                return Err(InstallFailure {
+                    point: FailurePoint::Preflight,
+                    report: format!(
+                        "The installation cannot start:\n  {id}: {detail}\nNothing has been written to the disk."
+                    ),
+                });
+            }
+        }
         if phase == Phase::System {
             on_event(InstallEvent::Progress(PlaybookProgress::PostModule(
                 "Fstab".to_owned(),

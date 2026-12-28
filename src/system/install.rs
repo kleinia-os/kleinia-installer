@@ -300,7 +300,7 @@ fn watch_progress(
                     if let PlaybookProgress::Phase(current) = &progress {
                         *phase.lock().unwrap_or_else(PoisonError::into_inner) = Some(*current);
                     }
-                    on_event(InstallEvent::Progress(progress));
+                    on_event(event_of(progress));
                 }
                 Err(IpcError::Disconnected) => break,
                 Err(err) => {
@@ -338,9 +338,25 @@ fn tee_stderr(stderr: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     receiver
 }
 
+/// The event the interface sees for a progress message of the installer.
+///
+/// The checks of the pre-flight phase are the only progress that carries an outcome the page
+/// shows on its own rather than as part of the current phase, so they get an event of their own.
+fn event_of(progress: PlaybookProgress) -> InstallEvent {
+    match progress {
+        PlaybookProgress::Check { id, passed, detail } => {
+            InstallEvent::Check { id, passed, detail }
+        }
+        progress => InstallEvent::Progress(progress),
+    }
+}
+
 /// pkexec exits with 126 or 127 when it did not run the program at all.
 const fn failure_point(phase: Option<Phase>, exit_code: Option<i32>) -> FailurePoint {
     match (phase, exit_code) {
+        // the pre-flight phase runs before the disk is opened, so a failure in it leaves the disk
+        // as it was
+        (Some(Phase::Preflight), _) => FailurePoint::Preflight,
         (Some(phase), _) => FailurePoint::During(phase),
         (None, Some(126 | 127)) => FailurePoint::NotStarted,
         (None, _) => FailurePoint::Unknown,
@@ -378,7 +394,13 @@ mod tests {
         let playbook = to_playbook(&request(InstallationType::WholeDisk, CopyMode::Bootc)).unwrap();
         assert_eq!(
             playbook.phases(),
-            [Phase::Disk, Phase::Files, Phase::System, Phase::Cleanup]
+            [
+                Phase::Preflight,
+                Phase::Disk,
+                Phase::Files,
+                Phase::System,
+                Phase::Cleanup
+            ]
         );
         assert!(playbook.encryption.is_none());
     }
@@ -440,6 +462,39 @@ mod tests {
             failure_point(Some(Phase::Files), Some(127)),
             FailurePoint::During(Phase::Files)
         );
+    }
+
+    #[test]
+    fn a_failure_before_the_disk_is_opened_leaves_it_untouched() {
+        // the pre-flight phase runs before anything is written, whatever the installer exited with
+        assert_eq!(
+            failure_point(Some(Phase::Preflight), Some(1)),
+            FailurePoint::Preflight
+        );
+        assert_eq!(
+            failure_point(Some(Phase::Preflight), None),
+            FailurePoint::Preflight
+        );
+    }
+
+    #[test]
+    fn the_checks_of_the_preflight_reach_the_interface() {
+        assert!(matches!(
+            event_of(PlaybookProgress::Check {
+                id: "tools".to_owned(),
+                passed: false,
+                detail: Some("the installer is missing umount".to_owned()),
+            }),
+            InstallEvent::Check {
+                id,
+                passed: false,
+                detail: Some(detail),
+            } if id == "tools" && detail == "the installer is missing umount"
+        ));
+        assert!(matches!(
+            event_of(PlaybookProgress::Phase(Phase::Disk)),
+            InstallEvent::Progress(PlaybookProgress::Phase(Phase::Disk))
+        ));
     }
 
     #[test]

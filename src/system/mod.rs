@@ -64,6 +64,15 @@ pub struct InstallRequest {
 pub enum InstallEvent {
     /// The phases that are going to run, in order.
     Plan(Vec<Phase>),
+    /// The outcome of one check of the pre-flight phase, and what it found.
+    Check {
+        /// The name of the check, which the interface shows a title for.
+        id: String,
+        passed: bool,
+        /// What the check found, in the words of the backend, or `None` when it has nothing to
+        /// add. It is technical, so it is shown as it is rather than translated.
+        detail: Option<String>,
+    },
     Progress(PlaybookProgress),
 }
 
@@ -72,6 +81,8 @@ pub enum InstallEvent {
 pub enum FailurePoint {
     /// Nothing was run, so the disk is as it was.
     NotStarted,
+    /// The checks that run before the installation failed, so the disk is as it was.
+    Preflight,
     During(Phase),
     /// The installer ran, but it is not known how far it got.
     Unknown,

@@ -180,6 +180,11 @@ impl FailurePage {
         let custom = APPLICATION_STATE.read().installation_type == Some(InstallationType::Custom);
         match self.point {
             FailurePoint::NotStarted => t!("page-failure-not-started"),
+            // the checks run before anything is opened for writing, so the disk is as it was
+            // whether the failure is recorded as the pre-flight point or as a failure of its phase
+            FailurePoint::Preflight | FailurePoint::During(Phase::Preflight) => {
+                t!("page-failure-preflight")
+            }
             _ if custom => t!("page-failure-custom"),
             FailurePoint::Unknown => t!("page-failure-unknown"),
             FailurePoint::During(Phase::Disk) => t!("page-failure-disk"),
