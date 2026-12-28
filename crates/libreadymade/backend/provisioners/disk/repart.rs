@@ -419,7 +419,12 @@ mod tests {
 
     #[test]
     fn set_encrypt_to_file_rejects_a_definition_without_a_partition_section() {
-        assert!(set_encrypt_to_file("[Unit]\nDescription=nothing\n", false).is_err());
+        let err = set_encrypt_to_file("[Unit]\nDescription=nothing\n", false)
+            .expect_err("a definition without a partition section was patched");
+        assert!(
+            err.to_string().contains("no [Partition] section"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Enable encryption on a copy of the definitions with the given `tpm` setting, check that only
@@ -482,7 +487,12 @@ mod tests {
         );
         let configs = SystemdRepartData::get_configs(layered_dir.path()).unwrap();
         assert!(matches!(
-            configs.configs["50-root.conf"].partition.encrypt,
+            configs
+                .configs
+                .get("50-root.conf")
+                .expect("the layered directory holds 50-root.conf")
+                .partition
+                .encrypt,
             EncryptOption::KeyFileTpm2
         ));
     }

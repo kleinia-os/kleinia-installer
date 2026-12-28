@@ -852,13 +852,20 @@ mod tests {
         )]);
 
         let completed = with_fstypes(&mounts).unwrap();
-        assert_eq!(completed.0[0].fstype.as_deref(), Some("btrfs"));
+        assert_eq!(
+            completed
+                .0
+                .first()
+                .and_then(|mount| mount.fstype.as_deref()),
+            Some("btrfs")
+        );
     }
 
     #[test]
     fn an_encrypted_mount_without_a_filesystem_type_must_be_decrypted_first() {
         // `MAPPER_CACHE` holds no entry for this partition because nothing in this test opens it,
         // so there is no mapper device to probe for the type.
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let mounts = Mounts(vec![Mount::new(
             PathBuf::from("/dev/nonexistent-encrypted-partition"),
             PathBuf::from("/"),
@@ -877,6 +884,7 @@ mod tests {
 
     #[test]
     fn a_failure_is_preceded_by_its_phase() {
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let playbook = Playbook {
             destination_disk: "/nonexistent/disk".into(),
             encryption: None,
@@ -952,6 +960,7 @@ mod tests {
             return;
         }
 
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let playbook = Playbook {
             destination_disk: "/nonexistent/disk".into(),
             encryption: None,
@@ -1086,6 +1095,7 @@ mod tests {
             return;
         }
 
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let playbook = Playbook {
             destination_disk: "/nonexistent/disk".into(),
             encryption: None,
@@ -1115,6 +1125,7 @@ mod tests {
     fn the_mappers_of_the_failed_targets_are_released_and_forgotten() {
         // A partition that was decrypted during the failed run, so it has a mapper in the cache.
         // The mapper does not exist, so closing it fails, which this best effort step only logs.
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let node = "/dev/nonexistent-readymade-encrypted-target";
         let mapper = PathBuf::from("/dev/mapper/readymade-test-nonexistent");
         Arc::get_mut(&mut *crate::backend::mounts::MAPPER_CACHE.write())
@@ -1153,7 +1164,7 @@ mod tests {
                 0o600,
                 "the key file is not restricted to its owner"
             );
-        }
+        };
 
         assert!(
             !path.exists(),

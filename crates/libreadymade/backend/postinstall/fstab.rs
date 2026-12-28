@@ -339,6 +339,7 @@ mod tests {
     fn an_encrypted_partition_without_a_mapper_device_is_an_error() {
         // `MAPPER_CACHE` holds no entry for this partition because nothing in this test opens it,
         // so its decrypted device is unknown and its entry cannot be written.
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let dir = tempfile::tempdir().unwrap();
         let mut root = mount(
             "/dev/nonexistent-encrypted-partition",
@@ -358,6 +359,7 @@ mod tests {
         // A mount that claims to be encrypted, but whose partition was never opened, so there is
         // no mapper device to take the UUID from. `MAPPER_CACHE` is empty of this partition because
         // nothing in this test opens it.
+        let _cache = crate::backend::mounts::lock_mapper_cache();
         let mount = Mount::new(
             PathBuf::from("/dev/nonexistent-encrypted-partition"),
             PathBuf::from("/"),

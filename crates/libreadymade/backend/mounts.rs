@@ -252,6 +252,26 @@ pub(crate) fn close_mappers_with(cryptsetup: &Path, mappers: &[PathBuf]) {
 pub static MAPPER_CACHE: std::sync::LazyLock<parking_lot::RwLock<Arc<MapperCache>>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(Arc::new(MapperCache::new())));
 
+/// Serializes the tests that touch [`MAPPER_CACHE`].
+///
+/// The cache is process-wide, while `cargo test` runs the tests of a crate as threads of one
+/// process: a test that inserts a mapper, or that takes one out again, is then observed by a test
+/// that expects the cache to hold no entry for its own device and fails for an unrelated reason.
+#[cfg(test)]
+pub(crate) static MAPPER_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`MAPPER_CACHE_LOCK`] for a test.
+///
+/// A test that panicked while holding the lock poisons it. The lock only serializes the tests
+/// against each other, which they still have to be after such a panic, so the poison is taken as
+/// a lock.
+#[cfg(test)]
+pub(crate) fn lock_mapper_cache() -> std::sync::MutexGuard<'static, ()> {
+    MAPPER_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Open the LUKS partition `node` as `/dev/mapper/{label}` and return the mapper path.
 ///
 /// Opened devices are cached in [`MAPPER_CACHE`], so decrypting the same node again returns the
@@ -588,6 +608,7 @@ mod tests {
     fn close_mappers_with_does_not_fail_on_a_missing_cryptsetup() {
         // Best effort: the installation has already failed and the caller reports that failure, so
         // an unavailable `cryptsetup` is only logged here.
+        let _cache = lock_mapper_cache();
         close_mappers_with(
             Path::new("/nonexistent/cryptsetup"),
             &[PathBuf::from("/dev/mapper/root")],
@@ -598,6 +619,7 @@ mod tests {
     fn close_mappers_with_closes_every_mapper_by_its_name() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        let _cache = lock_mapper_cache();
         let dir = tempfile::tempdir().unwrap();
         let closed = dir.path().join("closed");
         let cryptsetup = dir.path().join("cryptsetup");
