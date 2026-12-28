@@ -18,6 +18,7 @@ test:
     test -x build-out/readymade
     test $(stat -c %s build-out/readymade) -gt 1000000
     ! ldd build-out/readymade | grep -q "not found"
+    ! grep -q 'sentry.io' build-out/readymade
 
 package: build
     sed "s/{{"{{PKG_VERSION}}"}}/{{version}}/" dist/nfpm.yaml > .nfpm.rendered.yaml

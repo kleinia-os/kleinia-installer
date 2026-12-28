@@ -39,6 +39,8 @@ cargo build --release # Release build, omit --release for a debug build with sym
 
 The build should be successful if all dependencies are installed.
 
+Error reporting to Sentry is off unless `READYMADE_SENTRY_DSN` holds a DSN at compile time; a build without it contains no Sentry client and never reports anything.
+
 ## Running
 
 There are however more runtime dependencies required to actually run Readymade, which includes:

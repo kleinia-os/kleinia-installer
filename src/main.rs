@@ -65,18 +65,11 @@ fn handle_l10n() -> i18n_embed::fluent::FluentLanguageLoader {
 #[allow(clippy::missing_errors_doc)]
 #[allow(clippy::missing_panics_doc)]
 fn main() -> Result<()> {
+    // a demo build reports nothing, whatever the build environment holds
+    #[cfg(feature = "demo")]
+    let _sentry = init_sentry(None);
     #[cfg(not(feature = "demo"))]
-    let _guard = sentry::init((
-        "https://d5f6d7f57fee8ac5deac757e05d1b0bd@o271654.ingest.us.sentry.io/4510871707713536",
-        sentry::ClientOptions {
-            release: sentry::release_name!(),
-            send_default_pii: false,
-            auto_session_tracking: true,
-            session_mode: sentry::SessionMode::Application,
-            enable_logs: true,
-            ..Default::default()
-        },
-    ));
+    let _sentry = init_sentry(option_env!("READYMADE_SENTRY_DSN"));
     // PERF: this is probably premature optimisation but hey it kinda helps
     let langs_th = std::thread::spawn(|| LazyLock::force(&AVAILABLE_LANGS));
     let _guard = setup_hooks();
@@ -112,6 +105,39 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Start reporting to Sentry, if a DSN was compiled in through `READYMADE_SENTRY_DSN`.
+///
+/// Without a DSN nothing is set up at all: no client, no background transport and no session
+/// tracking, so `sentry_enabled` stays false and nothing is ever sent. The returned guard has to
+/// live for the rest of the run.
+fn init_sentry(dsn: Option<&str>) -> Option<sentry::ClientInitGuard> {
+    let dsn = dsn?;
+    Some(sentry::init((
+        dsn,
+        sentry::ClientOptions {
+            release: sentry::release_name!(),
+            send_default_pii: false,
+            auto_session_tracking: true,
+            session_mode: sentry::SessionMode::Application,
+            enable_logs: true,
+            ..Default::default()
+        },
+    )))
+}
+
+/// Whether a Sentry client is set up, which is what allows reports to be sent.
+fn sentry_enabled() -> bool {
+    sentry::Hub::current().client().is_some()
+}
+
+/// The `tracing` layer that turns log records into Sentry breadcrumbs, if Sentry is set up.
+fn sentry_layer<S>() -> Option<sentry::integrations::tracing::SentryLayer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    sentry_enabled().then(sentry::integrations::tracing::layer)
+}
+
 /// Run the playbook given on stdin, and report the progress to the IPC channel if there is one.
 #[cfg(not(feature = "demo"))]
 fn play_from_stdin(channel_id: Option<String>) -> Result<()> {
@@ -133,9 +159,11 @@ fn play_from_stdin(channel_id: Option<String>) -> Result<()> {
         None
     };
 
-    let result = playbook
-        .play(progress)
-        .inspect_err(|e| _ = sentry_eyre::capture_report(e));
+    let result = playbook.play(progress).inspect_err(|e| {
+        if sentry_enabled() {
+            _ = sentry_eyre::capture_report(e);
+        }
+    });
     // the parent needs every message to tell how far a failed installation got
     if forwarder.is_some_and(|thread| thread.join().is_err()) {
         tracing::error!("The progress reporting thread panicked");
@@ -185,7 +213,7 @@ fn setup_hooks() -> impl std::any::Any {
 
     tracing_subscriber::registry()
         .with(fmt::layer().pretty().with_ansi(!no_color::is_no_color()))
-        .with(sentry::integrations::tracing::layer())
+        .with(sentry_layer())
         .with(EnvFilter::from_env("READYMADE_LOG"))
         .with(
             tracing_journald::layer()
@@ -213,4 +241,15 @@ fn setup_hooks() -> impl std::any::Any {
         tmp = temp_dir.to_string_lossy()
     );
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_dsn_sentry_is_not_set_up() {
+        assert!(init_sentry(None).is_none());
+        assert!(!sentry_enabled());
+    }
 }
