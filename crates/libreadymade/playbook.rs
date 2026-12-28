@@ -784,6 +784,7 @@ mod tests {
             String::new(),
             None,
             None,
+            None,
         )]);
 
         let target_root = TargetRoot::mount(dir.path(), &mounts, None).unwrap();
@@ -835,6 +836,7 @@ mod tests {
                     String::new(),
                     None,
                     Some("root".to_owned()),
+                    None,
                 )]),
             }),
             filesystem_provisioner: None,
@@ -865,6 +867,7 @@ mod tests {
             String::new(),
             Some(EncryptionOption::KeyFile),
             Some("readymade-test-nonexistent".to_owned()),
+            None,
         )]);
         release_target_mappers(&mounts);
 

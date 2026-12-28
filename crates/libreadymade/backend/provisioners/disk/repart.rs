@@ -1,4 +1,6 @@
-use repart::{Config, EncryptOption, Output, OutputPartition, PartTypeIdent, Partition};
+use repart::{
+    Config, EncryptOption, FileSystem, Output, OutputPartition, PartTypeIdent, Partition,
+};
 
 use file_guard::Lock;
 use std::{collections::BTreeMap, ffi::OsStr, process::Stdio};
@@ -103,6 +105,7 @@ impl DiskProvisionerModule for Repart {
                                     label,
                                     mount_point,
                                     encrypt,
+                                    format,
                                     ..
                                 },
                         },
@@ -132,6 +135,7 @@ impl DiskProvisionerModule for Repart {
                                     }
                                 },
                                 label.clone(),
+                                format.map(FileSystem::as_str).map(ToOwned::to_owned),
                             )))
                         })
                     },

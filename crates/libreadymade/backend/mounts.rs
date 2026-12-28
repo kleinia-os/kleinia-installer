@@ -33,6 +33,13 @@ pub struct Mount {
     pub encryption_type: Option<EncryptionOption>,
     /// Label of the partition
     pub label: Option<String>,
+    /// Filesystem type of the partition (`btrfs`, `ext4`, `vfat`, …), or `None` if it is not known.
+    ///
+    /// The disk provisioner fills this in from the `Format=` of the partition's repart definition.
+    /// A custom partition layout can leave it out, and then the filesystem type has to be looked up
+    /// from the device itself.
+    #[serde(default)]
+    pub fstype: Option<String>,
     /// GPT Partition type (assume we only support GPT)
     // TODO: make this a method? / private
     #[serde(skip)]
@@ -47,6 +54,7 @@ impl Mount {
         options: String,
         encryption_type: Option<EncryptionOption>,
         label: Option<String>,
+        fstype: Option<String>,
     ) -> Self {
         Self {
             partition,
@@ -54,6 +62,7 @@ impl Mount {
             options,
             encryption_type,
             label,
+            fstype,
             gpt_type: OnceCell::default(),
         }
     }
@@ -512,6 +521,7 @@ mod tests {
                 String::new(),
                 None,
                 Some("root".to_owned()),
+                Some("btrfs".to_owned()),
             ),
             Mount::new(
                 PathBuf::from("/dev/nonexistent-plain-boot"),
@@ -519,6 +529,7 @@ mod tests {
                 String::new(),
                 None,
                 Some("boot".to_owned()),
+                Some("ext4".to_owned()),
             ),
         ]);
 
@@ -534,6 +545,7 @@ mod tests {
                 String::new(),
                 None,
                 Some("boot".to_owned()),
+                Some("ext4".to_owned()),
             ),
             Mount::new(
                 PathBuf::from("/dev/nonexistent-luks-root"),
@@ -541,6 +553,7 @@ mod tests {
                 String::new(),
                 Some(EncryptionOption::KeyFile),
                 Some("root".to_owned()),
+                Some("btrfs".to_owned()),
             ),
         ]);
 
@@ -609,6 +622,7 @@ mod tests {
             String::new(),
             Some(EncryptionOption::KeyFile),
             None,
+            Some("btrfs".to_owned()),
         );
 
         let err = cryptdata_for(&[&mount]).unwrap_err();

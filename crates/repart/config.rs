@@ -317,6 +317,23 @@ ini_enum! {
     }
 }
 
+impl FileSystem {
+    /// The filesystem type as `/etc/fstab` and `mount` spell it, which is also the value `Format=`
+    /// takes in a repart definition.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Btrfs => "btrfs",
+            Self::Xfs => "xfs",
+            Self::Vfat => "vfat",
+            Self::Erofs => "erofs",
+            Self::Squashfs => "squashfs",
+            Self::Swap => "swap",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Config;
