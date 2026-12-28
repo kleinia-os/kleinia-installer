@@ -47,12 +47,174 @@ pub struct Playbook {
     pub postinstall: Vec<crate::backend::postinstall::Module>,
 }
 
-// TODO: handle luks lol
-fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Container {
-    let mut container = Container::new(tempdir.path().to_owned());
+/// The root that the post-installation modules have to run in.
+///
+/// A `bootc` target root is an `ostree` sysroot rather than a system: it holds only `boot/`, `dev/`,
+/// `ostree/`, `proc/`, `run/`, `sys/` and `var/`, while everything the modules configure (`/usr/`,
+/// `/etc/fstab`, `/etc/locale.conf`, ...) is in the deployment that `ostree` unpacked into
+/// `<sysroot>/ostree/deploy/<stateroot>/deploy/<checksum>.0`. Images that are not `ostree` based
+/// keep their system in the target root itself, which is then returned unchanged.
+///
+/// # Errors
+///
+/// Returns an error if the target root is an `ostree` sysroot but does not hold exactly one
+/// deployment, since there is then no way to tell which deployed system the modules should
+/// configure. Installing to an empty disk leaves exactly one deployment.
+fn deployment_root(target_root: &Path) -> Result<PathBuf> {
+    let stateroots = target_root.join("ostree/deploy");
+    if !stateroots.is_dir() {
+        return Ok(target_root.to_owned());
+    }
+
+    let mut deployments = Vec::new();
+    for stateroot in directories_in(&stateroots)? {
+        deployments.extend(directories_in(&stateroot.join("deploy"))?);
+    }
+    deployments.sort();
+
+    match deployments.as_slice() {
+        [deployment] => Ok(deployment.clone()),
+        [] => Err(eyre!(
+            "The target root {} is an ostree sysroot but holds no deployment to configure",
+            target_root.display()
+        )),
+        _ => {
+            let deployments = deployments
+                .iter()
+                .map(|p| p.display().to_string())
+                .join(", ");
+            bail!(
+                "The target root {} holds more than one deployment, so the system to configure cannot be told apart: {deployments}",
+                target_root.display()
+            );
+        }
+    }
+}
+
+/// The directories directly in `dir`, sorted, ignoring entries that are not directories.
+///
+/// Symbolic links are not followed, so a link to a directory does not pass for a stateroot or a
+/// deployment. A `dir` that does not exist holds no directories.
+fn directories_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e)
+                .wrap_err_with(|| format!("Failed to list the directories in {}", dir.display()));
+        }
+    };
+
+    let mut directories = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .wrap_err_with(|| format!("Failed to list the directories in {}", dir.display()))?;
+        let file_type = entry.file_type().wrap_err_with(|| {
+            format!(
+                "Failed to tell what kind of entry {} is",
+                entry.path().display()
+            )
+        })?;
+        if file_type.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+/// Whether `mount` is the target root, which [`TargetRoot`] mounts below the scratch directory.
+fn is_the_root_mount(mount: &Mount) -> bool {
+    mount.mountpoint == Path::new("/")
+}
+
+/// The partition that holds the target system, mounted under a scratch directory.
+///
+/// The system of an `ostree` target root only shows up once the root partition is mounted (see
+/// [`deployment_root`]), so it is mounted before the container exists. It has to be unmounted after
+/// the container has taken its own mounts off again, which is why [`Playbook::setup_system`]
+/// creates this first and the container second, so that the container is dropped first.
+struct TargetRoot {
+    /// The root partition, unless `mounts` does not mount the target root at all.
+    partition: Option<Mounts>,
+    path: PathBuf,
+}
+
+impl TargetRoot {
+    /// Mount the root partition of `mounts` at `path`.
+    ///
+    /// The partition is mounted through [`Mounts::mount_all`], which is also what decrypts an
+    /// encrypted root and what applies the options of the partition (`subvol=...`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root partition cannot be mounted.
+    fn mount(path: &Path, mounts: &Mounts, passphrase: Option<&str>) -> Result<Self> {
+        let partitions = mounts
+            .0
+            .iter()
+            .filter(|mount| is_the_root_mount(mount))
+            .cloned()
+            .collect_vec();
+        let partition = if partitions.is_empty() {
+            None
+        } else {
+            Some(Mounts(partitions))
+        };
+        if let Some(partition) = &partition {
+            partition.mount_all(path, passphrase).wrap_err_with(|| {
+                format!("Failed to mount the target root at {}", path.display())
+            })?;
+        }
+        Ok(Self {
+            partition,
+            path: path.to_owned(),
+        })
+    }
+}
+
+impl Drop for TargetRoot {
+    fn drop(&mut self) {
+        if let Some(partition) = &self.partition
+            && let Err(e) = partition.umount_all(&self.path)
+        {
+            tracing::warn!(
+                "Failed to unmount the target root at {}: {e}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Mount the partitions of `mounts` under the installed system, and return a container that runs
+/// code inside it.
+///
+/// The container chroots into [`deployment_root`] of `tempdir`, which is where the system of a
+/// `bootc` installation actually lives: running in the sysroot would leave the modules without a
+/// `/usr` to work with and would write their configuration into a directory tree that the installed
+/// system never reads.
+///
+/// The root partition is not part of the mount table of the container. [`TargetRoot`] mounts it at
+/// `tempdir` itself, which is what makes the deployment reachable, and mounting it a second time at
+/// the container root would cover that deployment with the sysroot again. The other partitions keep
+/// their mount points, so that the `boot/` placeholder directory of the deployment is covered by
+/// the real `/boot` partition and, on `UEFI`, by the ESP mounted below it.
+///
+/// # Errors
+///
+/// Returns an error if the deployed system of the target root cannot be located.
+fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Result<Container> {
+    let mut container = Container::new(deployment_root(tempdir.path())?);
 
     for mount in &mounts.0 {
-        dbg!(&mount.mountpoint, &mount.partition);
+        if is_the_root_mount(mount) {
+            continue;
+        }
+        tracing::debug!(
+            mountpoint = %mount.mountpoint.display(),
+            partition = %mount.partition.display(),
+            "Mounting a partition of the target"
+        );
         container.add_mount(
             MountTarget {
                 target: mount.mountpoint.clone(),
@@ -78,7 +240,7 @@ fn mounts_to_container(tempdir: &tempfile::TempDir, mounts: &Mounts) -> Containe
 
     container.host_bind_mount();
 
-    container
+    Ok(container)
 }
 
 /// The LUKS key file written before the disk is provisioned.
@@ -260,15 +422,20 @@ impl Playbook {
         let tempdir = tempfile::tempdir()?;
         tracing::warn!("[PB-DBG] setup_system: tempdir={:?}", tempdir.path());
 
-        // XXX: This is a bit hacky, but this function should be called before output.generate_fstab() for
-        // the fstab generator to be correct, IF we're using encryption
-        //
-        // todo: Unfuck this
         tracing::warn!("[PB-DBG] setup_system: calling mounts_to_container()");
-        let mut container = mounts_to_container(&tempdir, mounts);
+        // The target root is mounted first, so that the system deployed inside it can be located;
+        // it stays mounted while the modules run and is unmounted after the container, which is
+        // dropped first because it comes last.
+        let _target_root = TargetRoot::mount(
+            tempdir.path(),
+            mounts,
+            self.encryption
+                .as_ref()
+                .map(|encryption| encryption.encryption_key.as_str()),
+        )?;
+        let mut container = mounts_to_container(&tempdir, mounts)
+            .wrap_err("Failed to locate the deployed system")?;
         tracing::warn!("[PB-DBG] setup_system: container created, entering chroot...");
-        // let fstab = mounts.generate_fstab()?;
-        // tiffin will run `nix::unistd::chdir("/")` when entering the container, so we can use `sysroot as above`
         tracing::warn!("[PB-DBG] setup_system: entering container.run()...");
         container
             .run(|| self.inner_sys_setup(mounts))
@@ -542,6 +709,87 @@ mod tests {
                 Some(PlaybookProgress::Phase(Phase::System))
             ),
             "the failure was not reported in the system phase: {progress:?}"
+        );
+    }
+
+    #[test]
+    fn a_system_without_ostree_is_configured_in_the_target_root_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+
+        assert_eq!(
+            deployment_root(dir.path()).unwrap(),
+            dir.path().to_owned(),
+            "a target root without ostree was not taken for the system root"
+        );
+    }
+
+    #[test]
+    fn an_ostree_system_is_configured_in_its_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployment = dir
+            .path()
+            .join("ostree/deploy/default/deploy/0d7f6b7b2f3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6.0");
+        std::fs::create_dir_all(deployment.join("etc")).unwrap();
+
+        assert_eq!(
+            deployment_root(dir.path()).unwrap(),
+            deployment,
+            "the system of an ostree sysroot was not located in its deployment"
+        );
+    }
+
+    #[test]
+    fn a_target_root_with_several_deployments_cannot_be_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir
+            .path()
+            .join("ostree/deploy/default/deploy/1111111111111111111111111111111111111111111111111111111111111111.0");
+        let second = dir.path().join(
+            "ostree/deploy/other/deploy/2222222222222222222222222222222222222222222222222222222222222222.0",
+        );
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        let err = deployment_root(dir.path())
+            .expect_err("a target root with several deployments was configured anyway");
+        let err = err.to_string();
+        for deployment in [&first, &second] {
+            assert!(
+                err.contains(&deployment.display().to_string()),
+                "the error does not name {deployment:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ostree_sysroot_without_a_deployment_cannot_be_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ostree/deploy/default/deploy")).unwrap();
+
+        assert!(
+            deployment_root(dir.path()).is_err(),
+            "a target root without a deployment was taken for the system root"
+        );
+    }
+
+    #[test]
+    fn a_target_root_without_a_root_partition_is_not_mounted() {
+        // An install that copies the system into mounts of its own does not mount the target root
+        // as a separate partition, so there is nothing to mount below the scratch directory.
+        let dir = tempfile::tempdir().unwrap();
+        let mounts = Mounts(vec![Mount::new(
+            PathBuf::from("/dev/nonexistent-readymade-boot"),
+            PathBuf::from("/boot"),
+            String::new(),
+            None,
+            None,
+        )]);
+
+        let target_root = TargetRoot::mount(dir.path(), &mounts, None).unwrap();
+        assert!(
+            target_root.partition.is_none(),
+            "the target root was mounted although the playbook does not mount it"
         );
     }
 
