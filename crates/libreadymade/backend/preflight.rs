@@ -298,63 +298,167 @@ fn image_check(playbook: &Playbook) -> (Check, Option<u64>) {
     }
 }
 
-/// The mounts the post-installation modules work with, put on the image by podman for as long as
-/// the guard lives.
+/// The driver whose store keeps the layers of an image unpacked in directories that can be read
+/// without mounting the image.
+const OVERLAY_DRIVER: &str = "overlay";
+
+/// What the layout check reports when the system it looks at has no `/etc` directory.
+const NO_ETC: &str = "the image has no /etc directory, so the post-installation modules have nowhere to write the configuration of the installed system";
+
+/// The storage driver of the store podman keeps the images in, such as `overlay`.
 ///
-/// podman creates and mounts a working container for an image, so the mount has to be taken off
-/// again on every way out of the image check, including the failing ones: a mount left behind
-/// keeps the image busy for the next run.
-struct PodmanMount {
-    reference: String,
+/// # Errors
+///
+/// Returns the reason podman gave when the store cannot be read, and a report that names no
+/// driver.
+fn image_store_driver() -> Result<String, String> {
+    let output = Command::new("podman")
+        .args(["info", "--format", "{{.Store.GraphDriverName}}"])
+        .output()
+        .map_err(|e| format!("`podman info` cannot be run: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("`podman info` failed with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let driver = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if driver.is_empty() {
+        return Err("`podman info` names no driver for the store of the images".to_owned());
+    }
+    Ok(driver)
 }
 
-impl PodmanMount {
-    /// Mount the image `reference` read-only on a path under the storage of podman.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason podman gave when the image cannot be mounted.
-    fn new(reference: &str) -> Result<(Self, PathBuf), String> {
-        let output = Command::new("podman")
-            .args(["mount", reference])
-            .output()
-            .map_err(|e| format!("`podman mount {reference}` cannot be run: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if stderr.is_empty() {
-                format!("`podman mount {reference}` failed with {}", output.status)
-            } else {
-                stderr
-            });
+/// The directories the overlay driver composes the layers of an image from, as
+/// `podman image inspect` reports them.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct OverlayLayers {
+    /// The directories of the layers below the topmost one, separated by `:`, the leftmost one
+    /// being the highest.
+    #[serde(default)]
+    lower_dir: String,
+    /// The directory of the topmost layer.
+    #[serde(default)]
+    upper_dir: String,
+}
+
+impl OverlayLayers {
+    /// The directories of the layers, from the bottom layer to the top.
+    fn directories(&self) -> Vec<PathBuf> {
+        let mut directories = (self.lower_dir.split(':'))
+            .filter(|directory| !directory.is_empty())
+            .map(PathBuf::from)
+            .rev()
+            .collect_vec();
+        if !self.upper_dir.is_empty() {
+            directories.push(PathBuf::from(&self.upper_dir));
         }
-        let root = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if root.is_empty() {
-            return Err(format!("`podman mount {reference}` named no mount point"));
-        }
-        Ok((
-            Self {
-                reference: reference.to_owned(),
-            },
-            PathBuf::from(root),
-        ))
+        directories
     }
 }
 
-impl Drop for PodmanMount {
-    fn drop(&mut self) {
-        match Command::new("podman")
-            .args(["unmount", &self.reference])
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                tracing::warn!("`podman unmount {}` failed with {status}", self.reference);
+/// The directories the layers of the image `reference` are unpacked into, from the bottom layer to
+/// the top.
+///
+/// # Errors
+///
+/// Returns the reason podman gave when the layers cannot be read, and a report that names no
+/// directory for them.
+fn image_layer_directories(reference: &str) -> Result<Vec<PathBuf>, String> {
+    let output = Command::new("podman")
+        .args(["image", "inspect", "--format", "{{json .GraphDriver.Data}}"])
+        .arg(reference)
+        .output()
+        .map_err(|e| format!("`podman image inspect {reference}` cannot be run: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!(
+                "`podman image inspect {reference}` failed with {}",
+                output.status
+            )
+        } else {
+            stderr
+        });
+    }
+    let layers: OverlayLayers = serde_json::from_slice(&output.stdout).map_err(|e| {
+        format!(
+            "`podman image inspect {reference}` does not report the directories of the layers: {e}"
+        )
+    })?;
+    let directories = layers.directories();
+    if directories.is_empty() {
+        return Err(format!(
+            "`podman image inspect {reference}` names no directory the layers of the image are unpacked into"
+        ));
+    }
+    Ok(directories)
+}
+
+/// Whether the entry `directory`/`name` of a layer is a whiteout, which removes `name` from every
+/// layer below the one that holds it.
+fn is_whiteout(directory: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(directory.join(format!(".wh.{name}"))).is_ok()
+}
+
+/// Whether `directory` of a layer is opaque, which removes everything the layers below keep in it.
+fn is_opaque(directory: &Path) -> bool {
+    std::fs::symlink_metadata(directory.join(".wh..wh..opq")).is_ok()
+}
+
+/// Whether the system whose unpacked layers are `layers`, from the bottom layer to the top, holds
+/// `path`, a path relative to its root.
+///
+/// The layers are read the way the overlay driver assembles them: the topmost layer that holds an
+/// entry wins, a whiteout `.wh.<name>` removes `<name>` from every layer below it, and the marker
+/// `.wh..wh..opq` removes everything the lower layers keep in its directory. Whether an entry is a
+/// file or a directory does not matter, and a symbolic link counts as the entry itself rather than
+/// as its target.
+///
+/// # Errors
+///
+/// Returns an error if `path` is absolute or names no entry at all, and if a layer the image is
+/// made of is not unpacked in its directory.
+fn image_has_path(layers: &[PathBuf], path: &str) -> Result<bool, String> {
+    if Path::new(path).is_absolute() {
+        return Err(format!(
+            "the path `{path}` inside an image is expected to be relative to its root"
+        ));
+    }
+    let components = (path.split('/'))
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect_vec();
+    if components.is_empty() {
+        return Err(format!("`{path}` names no content of an image"));
+    }
+
+    for layer in layers.iter().rev() {
+        if !layer.is_dir() {
+            return Err(format!(
+                "the layer {} of the image is not unpacked",
+                layer.display()
+            ));
+        }
+        for (level, component) in components.iter().enumerate() {
+            let directory = layer.join(components.iter().take(level).collect::<PathBuf>());
+            if is_whiteout(&directory, component) {
+                return Ok(false);
             }
-            Err(e) => {
-                tracing::warn!("`podman unmount {}` cannot be run: {e}", self.reference);
+        }
+        if std::fs::symlink_metadata(layer.join(components.iter().collect::<PathBuf>())).is_ok() {
+            return Ok(true);
+        }
+        for level in 1..components.len() {
+            let directory = layer.join(components.iter().take(level).collect::<PathBuf>());
+            if is_opaque(&directory) {
+                return Ok(false);
             }
         }
     }
+    Ok(false)
 }
 
 /// The programs the post-installation modules call inside the installed system, each with the
@@ -379,69 +483,41 @@ fn missing_target_programs(root: &Path, required: &[(&'static str, &'static str)
         .collect()
 }
 
-/// Check that the image holds what the post-installation modules need before the disk is touched.
+/// The programs of `required` that the image unpacked into `layers` does not hold.
 ///
-/// The image is mounted read-only and taken off again before this returns, whether the checks
-/// pass or not.
-fn image_layout_check(playbook: &Playbook) -> Check {
-    const ID: &str = "image-layout";
-    let source = match source(playbook) {
-        Ok(Some(source)) => source,
-        Ok(None) => {
-            return Check::passed(
-                ID,
-                Some("the playbook copies no system onto the disk".to_owned()),
-            );
-        }
-        Err(detail) => return Check::failed(ID, detail),
-    };
-
-    let (root, _mounted) = match source {
-        Source::Directory(path) => {
-            if !path.is_dir() {
-                return Check::failed(
-                    ID,
-                    format!(
-                        "the copy source {} is not a directory, so the system it holds cannot be inspected",
-                        path.display()
-                    ),
-                );
+/// # Errors
+///
+/// Returns the reason the layers cannot be read.
+fn missing_image_programs(
+    layers: &[PathBuf],
+    required: &[(&'static str, &'static str)],
+) -> Result<Vec<String>, String> {
+    let mut missing = Vec::new();
+    for (program, module) in required {
+        let mut found = false;
+        for directory in PROGRAM_DIRECTORIES {
+            if image_has_path(layers, &format!("{directory}/{program}"))? {
+                found = true;
+                break;
             }
-            (path, None)
         }
-        Source::ImageFile(path) => {
-            return Check::passed(
-                ID,
-                Some(format!(
-                    "{} is an image file whose layout can only be inspected once it is mounted",
-                    path.display()
-                )),
-            );
+        if !found {
+            missing.push(format!("{program} (for the {module} module)"));
         }
-        Source::Image(reference) => match PodmanMount::new(&reference) {
-            Ok((mount, root)) => (root, Some(mount)),
-            Err(detail) => {
-                return Check::failed(
-                    ID,
-                    format!("the image {reference} cannot be looked into: {detail}"),
-                );
-            }
-        },
-    };
-
-    if !root.join("etc").is_dir() {
-        return Check::failed(
-            ID,
-            "the image has no /etc directory, so the post-installation modules have nowhere to write the configuration of the installed system"
-                .to_owned(),
-        );
     }
+    Ok(missing)
+}
 
-    let required = required_target_programs(playbook);
-    let missing = missing_target_programs(&root, &required);
+/// The result of a layout check that saw an `/etc` directory and the programs `required`, with the
+/// programs the system does not hold as `missing` names them.
+fn layout_result(
+    id: &'static str,
+    required: &[(&'static str, &'static str)],
+    missing: &[String],
+) -> Check {
     if missing.is_empty() {
         Check::passed(
-            ID,
+            id,
             Some(if required.is_empty() {
                 "the image has an /etc directory and the modules call no program inside it"
                     .to_owned()
@@ -458,12 +534,120 @@ fn image_layout_check(playbook: &Playbook) -> Check {
         )
     } else {
         Check::failed(
-            ID,
+            id,
             format!(
                 "the image does not hold {}, which the post-installation modules call inside the installed system",
                 missing.join(", ")
             ),
         )
+    }
+}
+
+/// The layout check of the image whose layers are `layers`, from the bottom layer to the top.
+///
+/// # Errors
+///
+/// Returns the reason the layers cannot be read.
+fn image_content_check(
+    id: &'static str,
+    layers: &[PathBuf],
+    required: &[(&'static str, &'static str)],
+) -> Result<Check, String> {
+    if !image_has_path(layers, "etc")? {
+        return Ok(Check::failed(id, NO_ETC));
+    }
+    Ok(layout_result(
+        id,
+        required,
+        &missing_image_programs(layers, required)?,
+    ))
+}
+
+/// The layout check of an image whose store keeps its layers out of reach without mounting the
+/// image, which passes with the reason: what could not be looked at is not a reason to refuse an
+/// installation that the installation itself can carry out.
+fn unreadable_store_check(id: &'static str, reference: &str, driver: &str) -> Check {
+    Check::passed(
+        id,
+        Some(format!(
+            "the image {reference} is stored with the {driver} driver, whose image content cannot be inspected without mounting the image"
+        )),
+    )
+}
+
+/// Check that the image holds what the post-installation modules need before the disk is touched.
+///
+/// A directory is inspected where it lies. An image is read from the layers its store keeps
+/// unpacked, without mounting it: the live session keeps its own store on an overlay of the live
+/// medium, where mounting an image does not work, and the installation reads the layers the same
+/// way when it copies the system.
+fn image_layout_check(playbook: &Playbook) -> Check {
+    const ID: &str = "image-layout";
+    let source = match source(playbook) {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            return Check::passed(
+                ID,
+                Some("the playbook copies no system onto the disk".to_owned()),
+            );
+        }
+        Err(detail) => return Check::failed(ID, detail),
+    };
+    let required = required_target_programs(playbook);
+
+    match source {
+        Source::Directory(path) => {
+            if !path.is_dir() {
+                return Check::failed(
+                    ID,
+                    format!(
+                        "the copy source {} is not a directory, so the system it holds cannot be inspected",
+                        path.display()
+                    ),
+                );
+            }
+            if !path.join("etc").is_dir() {
+                return Check::failed(ID, NO_ETC);
+            }
+            layout_result(ID, &required, &missing_target_programs(&path, &required))
+        }
+        Source::ImageFile(path) => Check::passed(
+            ID,
+            Some(format!(
+                "{} is an image file whose layout can only be inspected once it is mounted",
+                path.display()
+            )),
+        ),
+        Source::Image(reference) => {
+            let driver = match image_store_driver() {
+                Ok(driver) => driver,
+                Err(detail) => {
+                    return Check::failed(
+                        ID,
+                        format!("the image {reference} cannot be looked into: {detail}"),
+                    );
+                }
+            };
+            if driver != OVERLAY_DRIVER {
+                return unreadable_store_check(ID, &reference, &driver);
+            }
+            let layers = match image_layer_directories(&reference) {
+                Ok(layers) => layers,
+                Err(detail) => {
+                    return Check::failed(
+                        ID,
+                        format!("the image {reference} cannot be looked into: {detail}"),
+                    );
+                }
+            };
+            match image_content_check(ID, &layers, &required) {
+                Ok(check) => check,
+                Err(detail) => Check::failed(
+                    ID,
+                    format!("the image {reference} cannot be looked into: {detail}"),
+                ),
+            }
+        }
     }
 }
 
@@ -1318,5 +1502,172 @@ mod tests {
 
         let layout = image_layout_check(&playbook);
         assert!(layout.passed, "{:?}", layout.detail);
+    }
+
+    /// The directories of the layers named in `names` under `root`, from the bottom layer to the
+    /// top, each holding the entries of `entries` at its index as empty files.
+    fn layers(root: &Path, names: &[&str], entries: &[&[&str]]) -> Vec<PathBuf> {
+        (names.iter().zip(entries))
+            .map(|(name, entries)| {
+                let diff = root.join(name).join("diff");
+                std::fs::create_dir_all(&diff).unwrap();
+                for entry in *entries {
+                    let path = diff.join(entry);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(&path, b"").unwrap();
+                }
+                diff
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_path_of_a_lower_layer_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(
+            dir.path(),
+            &["l1", "l2"],
+            &[&["etc/config", "usr/bin/a"], &["usr/bin/b"]],
+        );
+
+        assert!(image_has_path(&layers, "etc").unwrap());
+        assert!(image_has_path(&layers, "usr/bin/a").unwrap());
+        assert!(image_has_path(&layers, "usr/bin/b").unwrap());
+        assert!(
+            !image_has_path(&layers, "usr/bin/absent").unwrap(),
+            "a path no layer holds was found"
+        );
+    }
+
+    #[test]
+    fn a_whiteout_of_an_upper_layer_removes_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(
+            dir.path(),
+            &["l1", "l2"],
+            &[&["usr/bin/a", "usr/bin/b"], &["usr/bin/.wh.a"]],
+        );
+
+        assert!(
+            !image_has_path(&layers, "usr/bin/a").unwrap(),
+            "a path removed by a whiteout of an upper layer was found"
+        );
+        assert!(image_has_path(&layers, "usr/bin/b").unwrap());
+    }
+
+    #[test]
+    fn an_opaque_directory_hides_the_lower_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(
+            dir.path(),
+            &["l1", "l2"],
+            &[&["etc/config"], &["etc/.wh..wh..opq", "etc/added"]],
+        );
+
+        assert!(
+            !image_has_path(&layers, "etc/config").unwrap(),
+            "a path a lower layer keeps in an opaque directory was found"
+        );
+        assert!(image_has_path(&layers, "etc").unwrap());
+        assert!(image_has_path(&layers, "etc/added").unwrap());
+    }
+
+    #[test]
+    fn a_path_only_the_top_layer_adds_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(
+            dir.path(),
+            &["l1", "l2"],
+            &[&["etc/config"], &["usr/sbin/tool"]],
+        );
+
+        assert!(image_has_path(&layers, "usr/sbin/tool").unwrap());
+    }
+
+    #[test]
+    fn a_dangling_symlink_counts_as_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(dir.path(), &["l1"], &[&["usr/bin/.keep"]]);
+        let layer = layers.first().unwrap();
+        std::os::unix::fs::symlink("/usr/bin/absent", layer.join("usr/bin/sh")).unwrap();
+
+        assert!(image_has_path(&layers, "usr/bin/sh").unwrap());
+    }
+
+    #[test]
+    fn a_layer_that_is_not_unpacked_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = [dir.path().join("l1/diff")];
+
+        let error = image_has_path(&layers, "etc").unwrap_err();
+
+        assert!(error.contains("not unpacked"), "{error}");
+    }
+
+    #[test]
+    fn the_layer_directories_follow_the_report_of_podman() {
+        let layers = OverlayLayers {
+            lower_dir: "/store/overlay/aa/diff:/store/overlay/bb/diff".to_owned(),
+            upper_dir: "/store/overlay/cc/diff".to_owned(),
+        };
+
+        assert_eq!(
+            layers.directories(),
+            [
+                PathBuf::from("/store/overlay/bb/diff"),
+                PathBuf::from("/store/overlay/aa/diff"),
+                PathBuf::from("/store/overlay/cc/diff"),
+            ],
+            "the layers are not ordered from the bottom layer to the top"
+        );
+    }
+
+    #[test]
+    fn the_top_layer_of_a_single_layer_image_is_its_only_directory() {
+        let layers = OverlayLayers {
+            lower_dir: String::new(),
+            upper_dir: "/store/overlay/aa/diff".to_owned(),
+        };
+
+        assert_eq!(
+            layers.directories(),
+            [PathBuf::from("/store/overlay/aa/diff")]
+        );
+    }
+
+    #[test]
+    fn a_store_of_another_driver_passes_the_layout_check() {
+        let check = unreadable_store_check("image-layout", "containers-storage:system", "btrfs");
+
+        assert!(check.passed, "{:?}", check.detail);
+        assert!(
+            check
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("btrfs")),
+            "{:?}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_programs_of_the_image_are_looked_up_in_its_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = layers(
+            dir.path(),
+            &["l1", "l2"],
+            &[&["etc/config", "usr/bin/dracut"], &["usr/bin/.wh.dracut"]],
+        );
+        let required = [("dracut", "Dracut"), ("setfiles", "SELinux")];
+
+        let missing = missing_image_programs(&layers, &required).unwrap();
+
+        assert_eq!(
+            missing,
+            [
+                "dracut (for the Dracut module)".to_owned(),
+                "setfiles (for the SELinux module)".to_owned(),
+            ]
+        );
     }
 }
