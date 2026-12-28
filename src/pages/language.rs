@@ -229,11 +229,6 @@ impl SimpleComponent for LanguagePage {
                             set_margin_top: 2,
                             set_margin_bottom: 12,
                             set_margin_horizontal: 24,
-                            connect_row_activated[sender] => move |_, row| {
-                                if let Ok(index) = usize::try_from(row.index()) {
-                                    sender.input(LanguagePageMsg::Select(index));
-                                }
-                            },
                             #[wrap(Some)]
                             set_placeholder = &gtk::Label {
                                 add_css_class: "dimmed",
@@ -274,7 +269,8 @@ impl SimpleComponent for LanguagePage {
         let list = gtk::ListBox::new();
         let rows = choices
             .iter()
-            .map(|choice| {
+            .enumerate()
+            .map(|(index, choice)| {
                 let check = gtk::Image::builder()
                     .icon_name("object-select-symbolic")
                     .accessible_role(gtk::AccessibleRole::Presentation)
@@ -285,6 +281,10 @@ impl SimpleComponent for LanguagePage {
                     .subtitle(gtk::glib::markup_escape_text(&choice.region))
                     .activatable(true)
                     .build();
+                // the row carries its own choice: looking the choice up by the row's position in
+                // the list would follow the filtering and sorting of the list instead
+                let sender = sender.clone();
+                row.connect_activated(move |_| sender.input(LanguagePageMsg::Select(index)));
                 row.add_suffix(&check);
                 list.append(&row);
                 (row, check)
@@ -315,6 +315,7 @@ impl SimpleComponent for LanguagePage {
         // typing anywhere on the page searches
         widgets.search.set_key_capture_widget(Some(&widgets.page));
         APPLICATION_STATE.subscribe(sender.input_sender(), |_| LanguagePageMsg::Update);
+        model.show_selection();
         model.select(selected);
 
         ComponentParts { model, widgets }
@@ -328,8 +329,11 @@ impl SimpleComponent for LanguagePage {
                 self.list.invalidate_filter();
             }
             LanguagePageMsg::Select(index) => {
-                self.mark(self.selected, false);
+                if self.choices.get(index).is_none() {
+                    return;
+                }
                 self.selected = index;
+                self.show_selection();
                 self.select(index);
             }
             LanguagePageMsg::Confirm => {
@@ -347,18 +351,23 @@ impl SimpleComponent for LanguagePage {
 
 impl LanguagePage {
     fn select(&self, index: usize) {
-        self.mark(index, true);
         if let Some(choice) = self.choices.get(index) {
             set_lang(choice.language);
         }
     }
 
-    fn mark(&self, index: usize, selected: bool) {
-        if let Some((row, check)) = self.rows.get(index) {
+    /// Show the tick on the selected row and take it off every other row.
+    fn show_selection(&self) {
+        for ((row, check), selected) in self.rows.iter().zip(ticks(&self.choices, self.selected)) {
             check.set_visible(selected);
             row.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
         }
     }
+}
+
+/// Which rows carry the tick when the choice at `selected` is the one in use.
+fn ticks(choices: &[Choice], selected: usize) -> Vec<bool> {
+    (0..choices.len()).map(|index| index == selected).collect()
 }
 
 /// The choice for the locale the session runs in.
@@ -386,7 +395,7 @@ fn initial_choice(choices: &[Choice]) -> usize {
 /// that is about to be installed.
 fn set_lang(lang: &LanguageRow) {
     tracing::info!(lang.locale, "Using selected locale");
-    let Some(released) = resolve_released(lang.locale) else {
+    let Some(released) = select_locale(lang) else {
         tracing::error!(
             lang.locale,
             "No complete translation for the selected locale"
@@ -404,8 +413,14 @@ fn set_lang(lang: &LanguageRow) {
     // a right-to-left language has to flip the layout as well as the text
     gtk::Widget::set_default_direction(text_direction_for(&released));
     *crate::LL.write() = loader;
-    // the locale, not the language, is what the installed system is told
+}
+
+/// Remember the locale of the chosen row for the installed system, and return the language the
+/// interface is shown in. The locale, not the language, is what the installed system is told.
+fn select_locale(lang: &LanguageRow) -> Option<LanguageIdentifier> {
+    let released = resolve_released(lang.locale)?;
     APPLICATION_STATE.write().lang = Some(lang.locale.to_owned());
+    Some(released)
 }
 
 #[cfg(test)]
@@ -474,5 +489,43 @@ mod tests {
         );
         assert_eq!(text_direction_for(&lang("ar")), gtk::TextDirection::Rtl);
         assert_eq!(text_direction_for(&lang("he-IL")), gtk::TextDirection::Rtl);
+    }
+
+    fn choice_index(choices: &[Choice], locale: &str) -> usize {
+        choices
+            .iter()
+            .position(|choice| choice.language.locale == locale)
+            .expect("the language is listed")
+    }
+
+    fn ticked(ticks: &[bool]) -> Vec<usize> {
+        ticks.iter().positions(|&ticked| ticked).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn choosing_another_row_switches_the_language_and_moves_the_tick() {
+        let choices = Choice::list();
+        let english = choice_index(&choices, DEFAULT_LOCALE);
+        let chinese = choice_index(&choices, "zh_CN");
+        assert_ne!(english, chinese);
+
+        // the session starts in English, so its row is the only one ticked
+        assert_eq!(ticked(&ticks(&choices, english)), vec![english]);
+
+        // choosing the other row applies its language and remembers its locale
+        let released = select_locale(choices[chinese].language).expect("zh-CN is translated");
+        assert_eq!(released, lang("zh-Hans"));
+        assert_eq!(APPLICATION_STATE.read().lang.as_deref(), Some("zh_CN"));
+
+        // the list is rebuilt from the same choices; the tick follows the selected row
+        let rebuilt = Choice::list();
+        assert_eq!(ticked(&ticks(&rebuilt, chinese)), vec![chinese]);
+        assert_eq!(rebuilt[chinese].title, "简体中文");
+
+        // and back again, so neither direction depends on the starting language
+        let released = select_locale(choices[english].language).expect("en-US is translated");
+        assert_eq!(released, lang("en-US"));
+        assert_eq!(APPLICATION_STATE.read().lang.as_deref(), Some("en_US"));
+        assert_eq!(ticked(&ticks(&rebuilt, english)), vec![english]);
     }
 }
