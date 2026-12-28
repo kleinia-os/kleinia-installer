@@ -3,7 +3,6 @@ use crate::prelude::*;
 use color_eyre::Result;
 use color_eyre::eyre::OptionExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt::Write;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -25,13 +24,6 @@ impl PostInstallModule for Fstab {
 
 /// Generate a /etc/fstab file from the DDI partition types
 ///
-/// This function may be deprecated when systemd 256 hits f40, or when
-/// we rebase to f41
-///
-/// # XXX: This will read the config files in the ***CURRENT*** root context
-/// So you must have the same config files in the chroot, or exit the chroot,
-/// run this, then re-enter the chroot.
-///
 /// # Errors
 ///
 /// Returns an error if `/proc/mounts` cannot be read or parsed, a partition is not mounted, or
@@ -39,16 +31,12 @@ impl PostInstallModule for Fstab {
 pub fn generate_fstab(mounts: &Mounts) -> color_eyre::Result<String> {
     let mut fstab = String::new();
 
-    let mut partitions = mounts
-        .0
-        .iter()
-        .map(|m| ((m.mountpoint.clone(), m.partition.clone()), m))
-        .collect_vec();
+    let mut partitions = mounts.0.iter().collect_vec();
     // sort by mountpoint,
     // root goes first, then each subdirectory counting the slashes
-    partitions.sort_by(|((a_mnt, _), _), ((b_mnt, _), _)| {
-        let a_mnt = format!("{}", a_mnt.display());
-        let b_mnt = format!("{}", b_mnt.display());
+    partitions.sort_by(|a, b| {
+        let a_mnt = format!("{}", a.mountpoint.display());
+        let b_mnt = format!("{}", b.mountpoint.display());
         // If either path is root (/), it should go first
         if a_mnt == "/" {
             std::cmp::Ordering::Less
@@ -64,30 +52,79 @@ pub fn generate_fstab(mounts: &Mounts) -> color_eyre::Result<String> {
 
     tracing::trace!(?partitions, "Sorted partitions");
 
-    let bufreader = std::fs::read_to_string("/proc/mounts").wrap_err("cannot open /proc/mounts")?;
-    // BufReader::from(std::fs::File::open("/proc/mounts").wrap_err("cannot open /proc/mounts")?);
-    let mut fstypes = HashMap::new();
-    for line in bufreader.lines() {
-        let [_, mount, parttype, ..] = line.split(' ').collect::<Vec<_>>()[..] else {
-            bail!("Unexpected line in /proc/mounts: {line:?}");
+    let mount_table =
+        std::fs::read_to_string("/proc/mounts").wrap_err("cannot open /proc/mounts")?;
+
+    for mount in partitions {
+        tracing::trace!(?mount.partition, "Processing partition");
+
+        // The source of an encrypted partition in the mount table is its mapper device, not the
+        // LUKS container the mount refers to.
+        let mapper = if mount.encryption_type.is_some() {
+            let mapper_cache = crate::backend::mounts::MAPPER_CACHE.read();
+            let mapper = mapper_cache
+                .get(&format!("{}", mount.partition.display()))
+                .ok_or_else(|| eyre!("{} has not been decrypted", mount.partition.display()))?
+                .clone();
+            drop(mapper_cache);
+            Some(mapper)
+        } else {
+            None
         };
-        fstypes.insert(mount, parttype);
-    }
 
-    for ((mnt, part), mountobj) in partitions {
-        println!("Processing partition: {}", part.display());
-        // if let Some(_mntpnt) = part.ddi_mountpoint() {
-        tracing::trace!(?part, "Processing partition");
-
-        let mnt = format!("{}", mnt.display());
-        let fstype = fstypes
-            .get(mnt.as_str())
-            .ok_or_else(|| eyre!("{mnt} is not mounted, cannot determine its filesystem type"))?;
-        let entry = fstab_entry(mountobj, fstype)?;
+        let fstype = fstype_for(mount, mapper.as_deref(), &mount_table)?;
+        let entry = fstab_entry(mount, &fstype)?;
         writeln!(&mut fstab, "{entry}").unwrap();
     }
 
     Ok(fstab)
+}
+
+/// Look up the filesystem type of `mount` in `mount_table`, the contents of `/proc/mounts`.
+///
+/// `mapper` is the decrypted device of an encrypted partition and replaces `mount.partition` as
+/// the source to look for. Entries are matched by their source device because this runs inside
+/// the chroot of the installed system: the mount points named there are the paths of the
+/// deployment directory, for example `/tmp/xyz/ostree/deploy/default/deploy/abc.0`, whereas
+/// `mount.mountpoint` holds the mount point of the installed system, for example `/`.
+///
+/// A partition can be mounted several times from the same device, which is how btrfs subvolumes
+/// appear in the table. The root mount takes the entry with the shortest mount point of that
+/// device, because every subvolume path has the deployment directory as its prefix. Any other
+/// mount takes the entry whose mount point ends in that mount point, so `/home` matches
+/// `/tmp/xyz/ostree/deploy/default/deploy/abc.0/home`.
+///
+/// # Errors
+///
+/// Returns an error if a line of the table cannot be parsed, or if the device of `mount` does not
+/// appear in the table.
+fn fstype_for(mount: &Mount, mapper: Option<&Path>, mount_table: &str) -> Result<String> {
+    let device = mapper.unwrap_or(&mount.partition);
+    let device = device.display().to_string();
+    let mountpoint = mount.mountpoint.display().to_string();
+    let wanted_suffix = mountpoint.trim_start_matches('/').to_owned();
+
+    let mut best: Option<(usize, &str)> = None;
+    for line in mount_table.lines() {
+        let [source, table_mountpoint, fstype, ..] = line.split_whitespace().collect_vec()[..]
+        else {
+            bail!("Unexpected line in /proc/mounts: {line:?}");
+        };
+        if source != device {
+            continue;
+        }
+        let matches = if wanted_suffix.is_empty() {
+            true
+        } else {
+            table_mountpoint.ends_with(&format!("/{wanted_suffix}"))
+        };
+        if matches && best.is_none_or(|(len, _)| table_mountpoint.len() < len) {
+            best = Some((table_mountpoint.len(), fstype));
+        }
+    }
+
+    best.map(|(_, fstype)| fstype.to_owned())
+        .ok_or_else(|| eyre!("{device} is not mounted, cannot determine its filesystem type"))
 }
 
 /// Generate an FS Table entry for the partition,
@@ -227,6 +264,87 @@ mod tests {
             format!("{err:#}").contains("is not mounted"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// A mount table as seen from inside the chroot of a UEFI installation, whose root is the
+    /// deployment directory of a temporary ostree deployment.
+    const CHROOT_MOUNTS: &str = "\
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /tmp/.tmpA tmpfs rw,nosuid,nodev 0 0
+/dev/vda4 /tmp/.tmpA/ostree/deploy/default/deploy/abc.0 btrfs rw,relatime,subvol=root 0 0
+/dev/vda4 /tmp/.tmpA/ostree/deploy/default/deploy/abc.0/home btrfs rw,relatime,subvol=home 0 0
+/dev/vda3 /tmp/.tmpA/ostree/deploy/default/deploy/abc.0/boot ext4 rw,relatime 0 0
+/dev/vda2 /tmp/.tmpA/ostree/deploy/default/deploy/abc.0/boot/efi vfat rw,relatime 0 0
+";
+
+    fn mount(partition: &str, mountpoint: &str, encryption: Option<EncryptionOption>) -> Mount {
+        Mount::new(
+            PathBuf::from(partition),
+            PathBuf::from(mountpoint),
+            String::new(),
+            encryption,
+            None,
+        )
+    }
+
+    #[test]
+    fn the_filesystem_type_of_the_root_comes_from_the_device_in_the_chroot() {
+        let root = mount("/dev/vda4", "/", None);
+        assert_eq!(fstype_for(&root, None, CHROOT_MOUNTS).unwrap(), "btrfs");
+    }
+
+    #[test]
+    fn the_filesystem_type_of_an_efi_partition_comes_from_the_device_in_the_chroot() {
+        let efi = mount("/dev/vda2", "/boot/efi", None);
+        assert_eq!(fstype_for(&efi, None, CHROOT_MOUNTS).unwrap(), "vfat");
+    }
+
+    #[test]
+    fn an_encrypted_root_is_looked_up_under_its_mapper_device() {
+        // The mount table names the decrypted device, never the LUKS container.
+        const MOUNTS: &str = "\
+/dev/mapper/root /tmp/.tmpA/ostree/deploy/default/deploy/abc.0 btrfs rw 0 0
+";
+        let root = mount("/dev/vda4", "/", Some(EncryptionOption::KeyFile));
+
+        let fstype = fstype_for(&root, Some(Path::new("/dev/mapper/root")), MOUNTS).unwrap();
+        assert_eq!(fstype, "btrfs");
+    }
+
+    #[test]
+    fn an_encrypted_partition_without_a_mapper_device_is_an_error() {
+        // `MAPPER_CACHE` holds no entry for this partition because nothing in this test opens it,
+        // so its decrypted device is unknown and the filesystem type cannot be resolved.
+        let mounts = Mounts(vec![mount(
+            "/dev/nonexistent-encrypted-partition",
+            "/",
+            Some(EncryptionOption::KeyFile),
+        )]);
+
+        let err = generate_fstab(&mounts).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("decrypted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn subvolumes_of_one_device_are_not_confused_with_each_other() {
+        // `/` and `/home` are two subvolumes of `/dev/vda4`, so both appear in the table under
+        // paths that differ only in their trailing component.
+        let root = mount("/dev/vda4", "/", None);
+        let home = mount("/dev/vda4", "/home", None);
+
+        assert_eq!(fstype_for(&root, None, CHROOT_MOUNTS).unwrap(), "btrfs");
+        assert_eq!(fstype_for(&home, None, CHROOT_MOUNTS).unwrap(), "btrfs");
+    }
+
+    #[test]
+    fn a_device_missing_from_the_mount_table_is_an_error() {
+        let data = mount("/dev/vda5", "/home", None);
+
+        let err = fstype_for(&data, None, CHROOT_MOUNTS).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("/dev/vda5"), "unexpected error: {err}");
+        assert!(err.contains("not mounted"), "unexpected error: {err}");
     }
 
     #[test]
