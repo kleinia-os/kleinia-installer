@@ -381,6 +381,9 @@ impl Drop for LuksKeyfile {
 /// The steps of [`Playbook::play`], in the order they run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
+    /// The requirements of the installation are being checked. Nothing has been written to the
+    /// disk yet, and a failure here leaves it as it was.
+    Preflight,
     /// The disk provisioner is partitioning the disk. It also writes the system if the playbook has
     /// no filesystem provisioner.
     Disk,
@@ -394,6 +397,18 @@ pub enum Phase {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PlaybookProgress {
+    /// The outcome of one check of the pre-flight phase, and what it found
+    ///
+    /// The name of the check is owned rather than the `&'static str` of the check itself: the
+    /// message travels between the processes of the installer, which needs a `Deserialize` that
+    /// works for any lifetime, while a `&'static str` can only be deserialized when the message
+    /// itself lives for the rest of the program.
+    Check {
+        /// The name of the check, which the interface looks a localized title up by
+        id: String,
+        passed: bool,
+        detail: Option<String>,
+    },
     /// Start of a step of the playbook
     Phase(Phase),
     /// Start of a stage
@@ -423,9 +438,15 @@ impl Playbook {
     #[must_use]
     pub fn phases(&self) -> Vec<Phase> {
         if self.filesystem_provisioner.is_some() {
-            vec![Phase::Disk, Phase::Files, Phase::System, Phase::Cleanup]
+            vec![
+                Phase::Preflight,
+                Phase::Disk,
+                Phase::Files,
+                Phase::System,
+                Phase::Cleanup,
+            ]
         } else {
-            vec![Phase::Disk, Phase::System]
+            vec![Phase::Preflight, Phase::Disk, Phase::System]
         }
     }
 
@@ -441,9 +462,50 @@ impl Playbook {
     ///
     /// # Errors
     ///
-    /// Returns an error if provisioning, system setup or cleanup fails.
+    /// Returns an error if the installation does not meet the requirements of the playbook, or if
+    /// provisioning, system setup or cleanup fails. An installation that fails the requirements
+    /// leaves the destination disk untouched.
     pub fn play(&self, progress: mpsc::Sender<PlaybookProgress>) -> Result<()> {
         PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = Some(progress));
+        let result = self.play_checked();
+        PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = None);
+        result
+    }
+
+    /// Check the requirements of the installation and then run its phases.
+    ///
+    /// The checks come before everything else, including before the LUKS key file is written, so
+    /// that a playbook that cannot work leaves the machine as it found it.
+    fn play_checked(&self) -> Result<()> {
+        report_phase(Phase::Preflight);
+        tracing::warn!("[PB-DBG] step0: preflight");
+        let checks = crate::backend::preflight::run(self);
+        for check in &checks {
+            tracing::debug!(id = check.id, passed = check.passed, "Pre-flight check");
+            PROGRESS_SENDER.with_borrow(|tx| {
+                if let Some(tx) = tx.as_ref()
+                    && tx
+                        .send(PlaybookProgress::Check {
+                            id: check.id.to_owned(),
+                            passed: check.passed,
+                            detail: check.detail.clone(),
+                        })
+                        .is_err()
+                {
+                    tracing::debug!(id = check.id, "Nobody is listening for progress");
+                }
+            });
+        }
+        if let Some(report) = crate::backend::preflight::failure_report(&checks) {
+            tracing::warn!("[PB-DBG] preflight failed:\n{report}");
+            bail!("{report}");
+        }
+        tracing::warn!("[PB-DBG] step0 done");
+        self.run_phases()
+    }
+
+    /// Run the phases of [`Self::phases`] without checking the requirements first.
+    fn run_phases(&self) -> Result<()> {
         // The key file has to exist before the disk provisioner runs `systemd-repart --key-file`,
         // and it is removed again once the playbook is done, successfully or not.
         let _keyfile = match &self.encryption {
@@ -491,7 +553,6 @@ impl Playbook {
             unmount_targets(mounts);
             release_target_mappers(mounts);
         }
-        PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = None);
         result
     }
 
@@ -757,6 +818,16 @@ mod tests {
     };
     use std::os::unix::fs::PermissionsExt;
 
+    /// Run `body` with a progress channel installed the way [`Playbook::play`] does, and return
+    /// what it returned along with everything it reported.
+    fn reported(body: impl FnOnce() -> Result<()>) -> (Result<()>, Vec<PlaybookProgress>) {
+        let (tx, rx) = Playbook::channel();
+        PROGRESS_SENDER.with(|sender| *sender.borrow_mut() = Some(tx));
+        let result = body();
+        PROGRESS_SENDER.with(|sender| *sender.borrow_mut() = None);
+        (result, rx.into_iter().collect_vec())
+    }
+
     #[test]
     fn an_lsblk_filesystem_type_ignores_the_surrounding_whitespace() {
         assert_eq!(fstype_from_lsblk(b"btrfs\n").as_deref(), Some("btrfs"));
@@ -817,13 +888,60 @@ mod tests {
             filesystem_provisioner: None,
             postinstall: vec![],
         };
-        let (tx, rx) = Playbook::channel();
-        assert!(playbook.play(tx).is_err());
+        // The phases are run directly: the pre-flight refuses this playbook for its disk, which is
+        // the subject of `a_failed_preflight_leaves_the_disk_untouched`.
+        let (result, progress) = reported(|| playbook.run_phases());
+        assert!(result.is_err());
         assert!(matches!(
-            rx.into_iter().collect_vec()[..],
+            progress[..],
             [PlaybookProgress::Phase(Phase::Disk)]
         ));
-        assert_eq!(playbook.phases(), [Phase::Disk, Phase::System]);
+        assert_eq!(
+            playbook.phases(),
+            [Phase::Preflight, Phase::Disk, Phase::System]
+        );
+    }
+
+    #[test]
+    fn a_failed_preflight_leaves_the_disk_untouched() {
+        let playbook = Playbook {
+            destination_disk: "/dev/nonexistent-readymade-destination".into(),
+            encryption: None,
+            disk_provisioner: DiskProvisioner::Repart(Repart {
+                directory: "/nonexistent/definitions".into(),
+                copy_source: None,
+            }),
+            filesystem_provisioner: None,
+            postinstall: vec![],
+        };
+        let (tx, rx) = Playbook::channel();
+
+        let err = playbook.play(tx).unwrap_err().to_string();
+
+        assert!(
+            err.contains("Nothing has been written to the disk"),
+            "the failure does not say that the disk is untouched: {err}"
+        );
+        let progress = rx.into_iter().collect_vec();
+        assert!(
+            matches!(
+                progress.first(),
+                Some(PlaybookProgress::Phase(Phase::Preflight))
+            ),
+            "the pre-flight did not come first: {progress:?}"
+        );
+        assert!(
+            progress
+                .iter()
+                .any(|progress| matches!(progress, PlaybookProgress::Check { passed: false, .. })),
+            "the failed check was not reported: {progress:?}"
+        );
+        assert!(
+            !progress
+                .iter()
+                .any(|progress| matches!(progress, PlaybookProgress::Phase(Phase::Disk))),
+            "the disk phase ran although the pre-flight failed: {progress:?}"
+        );
     }
 
     #[test]
@@ -844,9 +962,8 @@ mod tests {
             filesystem_provisioner: None,
             postinstall: vec![],
         };
-        let (tx, rx) = Playbook::channel();
-        assert!(playbook.play(tx).is_err(), "the playbook succeeded");
-        let progress = rx.into_iter().collect_vec();
+        let (result, progress) = reported(|| playbook.run_phases());
+        assert!(result.is_err(), "the playbook succeeded");
         assert!(
             matches!(
                 progress.last(),
@@ -986,9 +1103,9 @@ mod tests {
             filesystem_provisioner: None,
             postinstall: vec![],
         };
-        let (tx, _rx) = Playbook::channel();
+        let (result, _progress) = reported(|| playbook.run_phases());
 
-        let err = playbook.play(tx).unwrap_err();
+        let err = result.expect_err("the playbook did not fail");
         let io_error = err
             .downcast_ref::<std::io::Error>()
             .expect("the playbook error is not the failure of the setup lock file");

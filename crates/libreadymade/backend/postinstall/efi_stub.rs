@@ -21,6 +21,10 @@ impl PostInstallModule for EfiStub {
         "EfiStub"
     }
 
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &["efibootmgr"]
+    }
+
     #[tracing::instrument(skip(self, context))]
     fn run(&self, context: &Context) -> Result<()> {
         // two guard clauses for checking EFI and

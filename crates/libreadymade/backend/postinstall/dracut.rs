@@ -13,6 +13,10 @@ impl PostInstallModule for Dracut {
         "Dracut"
     }
 
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &["dracut"]
+    }
+
     fn run(&self, _context: &Context) -> Result<()> {
         stage!(initramfs "Regenerating initramfs" {
             // We assume the installation wouldn't be used on another system (false only if you install

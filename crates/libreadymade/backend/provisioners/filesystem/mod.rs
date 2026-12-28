@@ -4,6 +4,7 @@ mod copy;
 use crate::prelude::*;
 pub use bootc::Bootc;
 pub use copy::Copy;
+pub(crate) use copy::{OCI_COPY_SOURCE_PREFIXES, is_oci_copy_source};
 
 use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};

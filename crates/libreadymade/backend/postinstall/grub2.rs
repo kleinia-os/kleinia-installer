@@ -110,6 +110,10 @@ impl PostInstallModule for GRUB2 {
         "GRUB2"
     }
 
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &["grub2-install"]
+    }
+
     fn run(&self, context: &Context) -> Result<()> {
         stage!(grub "Generating system grub defaults" {
             let mut defaults = Grub2Defaults::default();

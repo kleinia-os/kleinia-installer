@@ -13,6 +13,10 @@ impl PostInstallModule for ReinstallKernel {
         "ReinstallKernel"
     }
 
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &["kernel-install"]
+    }
+
     fn run(&self, _context: &Context) -> Result<()> {
         let kernel_vers = std::fs::read_dir("/lib/modules")?
             .map(|entry| entry.unwrap().file_name())

@@ -13,6 +13,10 @@ impl PostInstallModule for SELinux {
         "SELinux"
     }
 
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &["setfiles"]
+    }
+
     fn run(&self, _context: &Context) -> Result<()> {
         stage!(selinux "Setting SELinux labels" {
             crate::cmd!("setfiles" [

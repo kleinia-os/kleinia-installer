@@ -45,6 +45,15 @@ pub struct Context {
 pub trait PostInstallModule {
     #[must_use]
     fn name(&self) -> &'static str;
+    /// The programs of the installed system that [`Self::run`] calls, by file name.
+    ///
+    /// The pre-flight checks look them up in the image before the disk is touched, so that a
+    /// module cannot fail for a program the image never shipped once the system has been copied.
+    /// A module that calls no program of the installed system returns an empty list.
+    #[must_use]
+    fn requires_in_target(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Run the module inside the installed system.
     ///
     /// # Errors

@@ -10,10 +10,10 @@ pub struct Copy {
     pub copy_source: String,
 }
 
-const OCI_COPY_SOURCE_PREFIXES: [&str; 4] =
+pub const OCI_COPY_SOURCE_PREFIXES: [&str; 4] =
     ["containers-storage:", "docker://", "oci:", "oci-archive:"];
 
-fn is_oci_copy_source(copy_source: &str) -> bool {
+pub fn is_oci_copy_source(copy_source: &str) -> bool {
     OCI_COPY_SOURCE_PREFIXES
         .iter()
         .any(|prefix| copy_source.starts_with(prefix))

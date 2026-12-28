@@ -60,7 +60,7 @@ pub struct Repart {
 /// The ESP and the XBOOTLDR partition have to stay readable by the firmware and the bootloader,
 /// and a partition without `Format=` (the BIOS-BOOT partition) carries no filesystem that
 /// `systemd-repart` could encrypt, so neither takes `Encrypt=`.
-const fn is_encryptable(partition: &Partition) -> bool {
+pub(crate) const fn is_encryptable(partition: &Partition) -> bool {
     partition.format.is_some()
         && !matches!(
             partition.part_type,
