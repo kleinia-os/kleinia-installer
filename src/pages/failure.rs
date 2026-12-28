@@ -56,6 +56,7 @@ impl Component for FailurePage {
                         add_css_class: "boxed-list",
                         set_selection_mode: gtk::SelectionMode::None,
 
+                        #[name = "details"]
                         adw::ExpanderRow {
                             #[watch]
                             set_title: &t!("page-failure-details"),
@@ -64,6 +65,7 @@ impl Component for FailurePage {
                                 set_activatable: false,
                                 set_focusable: false,
 
+                                #[name = "scroller"]
                                 gtk::ScrolledWindow {
                                     set_max_content_height: 180,
                                     set_propagate_natural_height: true,
@@ -115,6 +117,29 @@ impl Component for FailurePage {
             log: gtk::TextBuffer::default(),
         };
         let widgets = view_output!();
+
+        // The cause of the failure is recorded after the report of the steps that
+        // ran before it, so open the details at their end and keep them there when
+        // a new report arrives. Scrolling stays free afterwards until the details
+        // are expanded again.
+        widgets.details.connect_expanded_notify({
+            let scroller = widgets.scroller.clone();
+            move |details| {
+                if details.is_expanded() {
+                    scroll_to_end(&scroller);
+                }
+            }
+        });
+        model.log.connect_changed({
+            let details = widgets.details.clone();
+            let scroller = widgets.scroller.clone();
+            move |_| {
+                if details.is_expanded() {
+                    scroll_to_end(&scroller);
+                }
+            }
+        });
+
         when_shown(&root, None, &widgets.retry);
         ComponentParts { model, widgets }
     }
@@ -162,6 +187,26 @@ impl FailurePage {
             FailurePoint::During(Phase::System | Phase::Cleanup) => t!("page-failure-system"),
         }
     }
+}
+
+/// Move the failure report to its end, where the cause of the failure is.
+///
+/// The scroll range is only known once the expanded row has been laid out, so the
+/// value is set from an idle callback and retried a few times while the range is
+/// still empty. Each call scrolls once: the user can scroll freely afterwards.
+fn scroll_to_end(scroller: &gtk::ScrolledWindow) {
+    fn attempt(scroller: gtk::ScrolledWindow, retries: u8) {
+        glib::idle_add_local_once(move || {
+            let adjustment = scroller.vadjustment();
+            let end = adjustment.upper() - adjustment.page_size();
+            if end > adjustment.lower() || retries == 0 {
+                adjustment.set_value(end);
+            } else {
+                attempt(scroller, retries - 1);
+            }
+        });
+    }
+    attempt(scroller.clone(), 3);
 }
 
 /// Write the failure report, followed by the log of the installer itself.
