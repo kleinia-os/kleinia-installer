@@ -85,6 +85,37 @@ impl Bootc {
         Ok(())
     }
 
+    /// Unmount the temporary root `target` and everything the provisioning run mounted for it.
+    ///
+    /// This runs on the way out of the provisioning run, whether `bootc` succeeded or not, because
+    /// the temporary root is deleted as soon as the run returns: a mount left pointing into it
+    /// dangles, and the target partitions have to be free for the next attempt.
+    ///
+    /// `var_tmp_redirected` tells whether the live `/var/tmp` was replaced by a bind mount into
+    /// `target`, which disappears with it and therefore has to come off before the recursive
+    /// unmount.
+    fn undo_target_mounts(mounts: &Mounts, target: &Path, var_tmp_redirected: bool) {
+        if var_tmp_redirected
+            && let Err(e) = std::process::Command::new("umount")
+                .arg("/var/tmp")
+                .status()
+        {
+            tracing::warn!("Failed to unmount the /var/tmp redirection: {e}");
+        }
+        if let Err(e) = mounts.umount_all(target) {
+            tracing::warn!(
+                "Failed to unmount the target partitions: {e}, unmounting the temporary root recursively"
+            );
+            let target_str = target.to_str().unwrap_or_default();
+            if let Err(e) = std::process::Command::new("umount")
+                .args(["-R", "-l", target_str])
+                .status()
+            {
+                tracing::warn!("Failed to run `umount -R -l {target_str}`: {e}");
+            }
+        }
+    }
+
     // This cleans up any folder that is not on the bootc whitelist from a bootc-installed filesystem
     fn bootc_cleanup(mountpoint: &Path) -> Result<()> {
         _ = std::fs::read_dir(mountpoint)?.try_for_each(|f| {
@@ -111,6 +142,16 @@ impl FileSystemProvisionerModule for Bootc {
         let bootc_rootfs_mountpoint = tmproot.path();
         let mut sorted_mounts = mounts.clone();
         sorted_mounts.sort_mounts();
+
+        // Everything mounted from here on is taken off again on the way out, whether `bootc` runs
+        // to completion or not: the temporary root is deleted as soon as this function returns, so
+        // a mount that still points into it is left dangling behind, and the target partitions
+        // have to be free for the next attempt.
+        let var_tmp_redirected = std::cell::Cell::new(false);
+        scopeguard::defer! {
+            Self::undo_target_mounts(mounts, bootc_rootfs_mountpoint, var_tmp_redirected.get());
+        }
+
         sorted_mounts.mount_all(
             bootc_rootfs_mountpoint,
             playbook
@@ -138,6 +179,7 @@ impl FileSystemProvisionerModule for Bootc {
             .args(["--bind", scratch_str, "/var/tmp"])
             .status();
         tracing::warn!("[KLEINIA-DEBUG] var/tmp redirect result: {:?}", vt_status);
+        var_tmp_redirected.set(vt_status.is_ok_and(|status| status.success()));
 
         // Live env workaround: bind /dev into target (bootc needs device nodes)
         let devdir = bootc_rootfs_mountpoint.join("dev");
@@ -207,23 +249,6 @@ impl FileSystemProvisionerModule for Bootc {
         self.bootc_copy(bootc_rootfs_mountpoint, generate_cryptdata(mounts)?)?;
         tracing::warn!("[KLEINIA-DEBUG] bootc_copy returned OK");
 
-        // Undo /var/tmp redirect
-        tracing::warn!("[KLEINIA-DEBUG] undoing var/tmp redirect");
-        let _ = std::process::Command::new("umount")
-            .arg("/var/tmp")
-            .status();
-
-        tracing::warn!("[KLEINIA-DEBUG] unmounting all");
-        if let Err(e) = mounts.umount_all(bootc_rootfs_mountpoint) {
-            tracing::warn!(
-                "[KLEINIA-DEBUG] umount_all failed: {:?}, using lazy umount",
-                e
-            );
-            let root_str = bootc_rootfs_mountpoint.to_str().unwrap_or_default();
-            let _ = std::process::Command::new("umount")
-                .args(["-R", "-l", root_str])
-                .status();
-        }
         tracing::warn!("[KLEINIA-DEBUG] run() complete");
         Ok(())
     }

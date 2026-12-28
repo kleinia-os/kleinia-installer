@@ -362,43 +362,6 @@ pub struct CryptData {
     pub tpm: bool,
 }
 
-/// Check whether `node` is a LUKS device.
-///
-/// `cryptsetup isLuks` reports "not a LUKS device" with exit status 1, which maps to `false`; any
-/// other non-zero status (or none at all, such as a missing `cryptsetup`) means the check itself
-/// failed and is returned as an error instead of being reported as a plain partition.
-///
-/// # Errors
-///
-/// Returns an error if `cryptsetup` cannot be run or exits with a status other than 0 or 1.
-pub fn is_luks(node: &Path) -> Result<bool> {
-    is_luks_with(Path::new("cryptsetup"), node)
-}
-
-/// [`is_luks`], with the binary to run given explicitly.
-fn is_luks_with(cryptsetup: &Path, node: &Path) -> Result<bool> {
-    let output = Command::new(cryptsetup)
-        .arg("isLuks")
-        .arg(node)
-        .output()
-        .wrap_err_with(|| {
-            format!(
-                "Failed to run {} isLuks on {}",
-                cryptsetup.display(),
-                node.display()
-            )
-        })?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        code => Err(eyre!(
-            "cryptsetup isLuks on {} exited with {code:?}: {}",
-            node.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-    }
-}
-
 fn cryptsetup_luks_uuid(node: &Path) -> Result<String, color_eyre::eyre::Error> {
     let cmd = Command::new("cryptsetup")
         .arg("luksUUID")
@@ -416,17 +379,22 @@ fn cryptsetup_luks_uuid(node: &Path) -> Result<String, color_eyre::eyre::Error> 
 /// Generate the crypttab and kernel cmdline options for the LUKS partitions in `mounts`, or
 /// `None` if there are none.
 ///
+/// A partition is LUKS when its [`Mount::encryption_type`] is set, which is what the disk
+/// provisioner read from the repart definition's `Encrypt=` and what [`Mount::mount`] decides
+/// whether to open the partition by. The partition is never probed for LUKS headers:
+/// `cryptsetup isLuks` would have to run inside the installed system, whose image does not have
+/// `cryptsetup` installed, while the live environment that mounts the partitions does.
+///
 /// # Errors
 ///
-/// Returns an error if a partition's LUKS state or UUID cannot be determined, a LUKS partition has
-/// no label, or writing the crypttab entries fails.
+/// Returns an error if a LUKS partition's UUID cannot be determined, a LUKS partition has no
+/// label, or writing the crypttab entries fails.
 pub fn generate_cryptdata(mounts: &Mounts) -> Result<Option<CryptData>, color_eyre::eyre::Error> {
-    let mut luks_partitions = Vec::new();
-    for part in &mounts.0 {
-        if is_luks(&part.partition)? {
-            luks_partitions.push(part);
-        }
-    }
+    let luks_partitions = mounts
+        .0
+        .iter()
+        .filter(|part| part.encryption_type.is_some())
+        .collect_vec();
     if luks_partitions.is_empty() {
         return Ok(None);
     }
@@ -499,20 +467,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_luks_reports_a_missing_cryptsetup_as_an_error() {
-        let err =
-            is_luks_with(Path::new("/nonexistent/cryptsetup"), Path::new("/dev/null")).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("Failed to run"),
-            "unexpected error: {err:#}"
-        );
+    fn generate_cryptdata_is_none_without_an_encrypted_partition() {
+        let mounts = Mounts(vec![
+            Mount::new(
+                PathBuf::from("/dev/nonexistent-plain-root"),
+                PathBuf::from("/"),
+                String::new(),
+                None,
+                Some("root".to_owned()),
+            ),
+            Mount::new(
+                PathBuf::from("/dev/nonexistent-plain-boot"),
+                PathBuf::from("/boot"),
+                String::new(),
+                None,
+                Some("boot".to_owned()),
+            ),
+        ]);
+
+        assert!(generate_cryptdata(&mounts).unwrap().is_none());
     }
 
     #[test]
-    fn is_luks_maps_the_cryptsetup_exit_status_to_luks_or_not() {
-        // `cryptsetup isLuks` exits with 0 for a LUKS device and 1 for anything else.
-        assert!(is_luks_with(Path::new("/bin/true"), Path::new("/dev/null")).unwrap());
-        assert!(!is_luks_with(Path::new("/bin/false"), Path::new("/dev/null")).unwrap());
+    fn generate_cryptdata_covers_exactly_the_encrypted_partitions() {
+        let mounts = Mounts(vec![
+            Mount::new(
+                PathBuf::from("/dev/nonexistent-plain-boot"),
+                PathBuf::from("/boot"),
+                String::new(),
+                None,
+                Some("boot".to_owned()),
+            ),
+            Mount::new(
+                PathBuf::from("/dev/nonexistent-luks-root"),
+                PathBuf::from("/"),
+                String::new(),
+                Some(EncryptionOption::KeyFile),
+                Some("root".to_owned()),
+            ),
+        ]);
+
+        // The encrypted partition is picked up, and reading its LUKS UUID is what fails here: the
+        // path is not an existing device. Nothing else about the unencrypted partition is looked
+        // at, so the error can only name the encrypted one.
+        let err = generate_cryptdata(&mounts).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Failed to get the LUKS UUID"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("/dev/nonexistent-luks-root"),
+            "the error does not name the encrypted partition: {err}"
+        );
+        assert!(
+            !err.contains("/dev/nonexistent-plain-boot"),
+            "the unencrypted partition was treated as LUKS: {err}"
+        );
     }
 
     #[test]

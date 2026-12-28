@@ -126,8 +126,12 @@ pub fn fstab_entry(mount: &Mount, fstype: &str) -> color_eyre::Result<String> {
     // let's get the UUID
 
     // let uuid = self.uuid.to_string();
-    // Check if the disk is encrypted
-    let is_encrypted = crate::backend::mounts::is_luks(&mount.partition)?;
+    // Check if the disk is encrypted. `encryption_type` is what the disk provisioner read from the
+    // repart definition's `Encrypt=` and what `Mount::mount` decided whether to open the partition
+    // by, so it is the authoritative answer. This module runs inside the installed system, whose
+    // image has no `cryptsetup`, so probing the partition with `cryptsetup isLuks` would fail the
+    // installation on a system whose partitions were mounted just fine in the live environment.
+    let is_encrypted = mount.encryption_type.is_some();
     let uuid_string = if is_encrypted {
         tracing::trace!("Partition is encrypted");
         // We're gonna do what's called a pro gamer move.
@@ -221,6 +225,46 @@ mod tests {
         let err = generate_fstab(&mounts).unwrap_err();
         assert!(
             format!("{err:#}").contains("is not mounted"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_partition_must_have_been_decrypted_before_its_entry_is_written() {
+        // A mount that claims to be encrypted, but whose partition was never opened, so there is
+        // no mapper device to take the UUID from. `MAPPER_CACHE` is empty of this partition because
+        // nothing in this test opens it.
+        let mount = Mount::new(
+            PathBuf::from("/dev/nonexistent-encrypted-partition"),
+            PathBuf::from("/"),
+            String::new(),
+            Some(EncryptionOption::KeyFile),
+            Some("root".to_owned()),
+        );
+
+        let err = fstab_entry(&mount, "btrfs").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has not been decrypted"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn an_unencrypted_partition_is_resolved_without_running_anything() {
+        // `/dev/null` canonicalizes to a path lsblk accepts, but it is not a block device and has
+        // no UUID, so the entry fails on the missing UUID rather than reaching for `cryptsetup`,
+        // which is absent inside the installed system this runs in.
+        let mount = Mount::new(
+            PathBuf::from("/dev/null"),
+            PathBuf::from("/"),
+            String::new(),
+            None,
+            Some("root".to_owned()),
+        );
+
+        let err = fstab_entry(&mount, "btrfs").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("can't find uuid"),
             "unexpected error: {err:#}"
         );
     }

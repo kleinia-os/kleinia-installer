@@ -196,11 +196,14 @@ impl Playbook {
             )?),
             None => None,
         };
-        // todo: maybe use a guard here
+        // The targets of a failed installation are unmounted again once the phases below give up,
+        // so the mount points have to survive the closure that runs them.
+        let mut provisioned: Option<Mounts> = None;
         let result = (|| {
             report_phase(Phase::Disk);
             tracing::warn!("[PB-DBG] step1: disk_provisioner.run()");
             let mounts = self.disk_provisioner.run(self)?;
+            provisioned = Some(mounts.clone());
             tracing::warn!("[PB-DBG] step1 done, mounts={:?}", mounts);
             if let Some(filesystem_provisioner) = &self.filesystem_provisioner {
                 report_phase(Phase::Files);
@@ -223,6 +226,11 @@ impl Playbook {
             tracing::warn!("[PB-DBG] ALL STEPS COMPLETE");
             Ok(())
         })();
+        if result.is_err()
+            && let Some(mounts) = &provisioned
+        {
+            unmount_targets(mounts);
+        }
         PROGRESS_SENDER.with(|tx| *tx.borrow_mut() = None);
         result
     }
@@ -349,6 +357,92 @@ impl Playbook {
     }
 }
 
+/// Unmount the targets of `mounts` that are still mounted after the installation failed.
+///
+/// The playbook cannot unmount through [`Mounts::umount_all`] here: that needs the root the
+/// targets were mounted under, and only the provisioner that mounts them knows it — `bootc`
+/// mounts under a temporary directory that is dropped when it returns, and `bootc install
+/// to-filesystem` keeps a mount of the target root under `/run/bootc/storage` of its own, while
+/// `copy` mounts under `/mnt/custom`. What survives the failure is the mount itself, so the
+/// targets are looked up in the live mount table by their source device and unmounted where they
+/// are, deepest mount point first so that nested mounts come off before their parents.
+///
+/// This is best effort. The installation has already failed, and the error that caused it is the
+/// one the user has to see, so a target that cannot be unmounted is only logged. A target left
+/// mounted keeps its device busy, which makes the next attempt in the same live session fail.
+fn unmount_targets(mounts: &Mounts) {
+    let devices = target_devices(mounts);
+    let mount_table = match std::fs::read_to_string("/proc/self/mounts") {
+        Ok(mount_table) => mount_table,
+        Err(e) => {
+            tracing::warn!("Failed to read the mount table to unmount the target partitions: {e}");
+            return;
+        }
+    };
+
+    for mountpoint in target_mountpoints(&devices, &mount_table) {
+        tracing::warn!("Unmounting {:?} after the failed installation", mountpoint);
+        match nix::mount::umount(&mountpoint) {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!("Failed to unmount {mountpoint:?}: {e}");
+                if let Err(e) = nix::mount::umount2(&mountpoint, nix::mount::MntFlags::MNT_DETACH) {
+                    tracing::warn!("Failed to unmount {mountpoint:?} lazily: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// The devices the targets of `mounts` were mounted from: their partitions, and for an encrypted
+/// partition the mapper device it was decrypted to.
+fn target_devices(mounts: &Mounts) -> Vec<PathBuf> {
+    let mapper_cache = crate::backend::mounts::MAPPER_CACHE.read();
+    let mut devices = Vec::new();
+    for mount in &mounts.0 {
+        devices.push(mount.partition.clone());
+        if let Some(mapper) = mapper_cache.get(&mount.partition.display().to_string()) {
+            devices.push(mapper.clone());
+        }
+    }
+    devices
+}
+
+/// The mount points in `mount_table` whose source device is one of `devices`, deepest first.
+fn target_mountpoints(devices: &[PathBuf], mount_table: &str) -> Vec<PathBuf> {
+    let mut mountpoints = mount_table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let device = fields.next()?;
+            let mountpoint = fields.next()?;
+            devices
+                .iter()
+                .any(|expected| is_the_same_device(device, expected))
+                .then(|| PathBuf::from(mountpoint))
+        })
+        .collect_vec();
+    mountpoints.sort_by_key(|mountpoint| std::cmp::Reverse(mountpoint.components().count()));
+    mountpoints
+}
+
+/// Whether `device`, named the way the mount table names it, is the device `expected`.
+///
+/// The mount table names a device as it was mounted, which may be a symlink such as
+/// `/dev/mapper/root` for an encrypted target or its target `/dev/dm-0` after `udev` resolved it,
+/// so the two are also compared after resolving them.
+fn is_the_same_device(device: &str, expected: &Path) -> bool {
+    let device = Path::new(device);
+    device == expected
+        || match (
+            std::fs::canonicalize(device),
+            std::fs::canonicalize(expected),
+        ) {
+            (Ok(device), Ok(expected)) => device == expected,
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +501,62 @@ mod tests {
             ),
             "the failure was not reported in the system phase: {progress:?}"
         );
+    }
+
+    #[test]
+    fn the_mount_points_of_the_targets_are_the_ones_selected_for_unmounting() {
+        // The target root is mounted twice under different roots: once by readymade before
+        // `bootc` ran, and once by `bootc install to-filesystem` itself under /run/bootc/storage,
+        // which outlives the provisioner. Both have to come off, deepest mount point first, while
+        // the mounts of the running live system stay where they are.
+        let mount_table = "\
+/dev/vda4 /run/bootc/storage btrfs rw,relatime,subvol=/ 0 0
+/dev/vda4 /run/bootc/storage/boot btrfs rw,relatime,subvol=/boot 0 0
+/dev/vda1 /run/bootc/storage/boot/efi vfat rw,relatime 0 0
+/dev/sr0 /run/initramfs/live iso9660 ro 0 0
+";
+        let devices = [PathBuf::from("/dev/vda4")];
+
+        assert_eq!(
+            target_mountpoints(&devices, mount_table),
+            [
+                PathBuf::from("/run/bootc/storage/boot"),
+                PathBuf::from("/run/bootc/storage"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_installation_reports_the_failure_that_caused_it() {
+        // `setup_system` fails here because it cannot write its lock file outside of root. The
+        // targets of the mounted partitions are then looked up for unmounting, which is best
+        // effort and must not replace the error the user has to see.
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+
+        let playbook = Playbook {
+            destination_disk: "/nonexistent/disk".into(),
+            encryption: None,
+            disk_provisioner: DiskProvisioner::Manual(Manual {
+                mounts: Mounts(vec![Mount::new(
+                    PathBuf::from("/dev/nonexistent-readymade-target"),
+                    PathBuf::from("/readymade-test-target"),
+                    String::new(),
+                    None,
+                    Some("root".to_owned()),
+                )]),
+            }),
+            filesystem_provisioner: None,
+            postinstall: vec![],
+        };
+        let (tx, _rx) = Playbook::channel();
+
+        let err = playbook.play(tx).unwrap_err();
+        let io_error = err
+            .downcast_ref::<std::io::Error>()
+            .expect("the playbook error is not the failure of the setup lock file");
+        assert_eq!(io_error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
