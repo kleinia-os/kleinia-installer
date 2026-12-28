@@ -178,7 +178,7 @@ impl Component for InstallationPage {
                     let index = index.saturating_add(1);
                     self.detail = Some(t!(
                         "page-installation-module",
-                        module = module,
+                        module = translate_module(&module),
                         index = index,
                         total = total
                     ));
@@ -277,6 +277,26 @@ fn translate_stage(stage: String) -> String {
         "Reinstalling kernels" => t!("stage-kernel"),
         "Setting SELinux labels" => t!("stage-selinux"),
         _ => stage,
+    }
+}
+
+/// The backend reports its post-install modules by identifier, the way they are named in the
+/// configuration file. Modules without a translation are shown as they are.
+fn translate_module(module: &str) -> String {
+    match module {
+        "CleanupBoot" => t!("page-installation-module-cleanup-boot"),
+        "CryptSetup" => t!("page-installation-module-crypt-setup"),
+        "Dracut" => t!("page-installation-module-dracut"),
+        "EfiStub" => t!("page-installation-module-efi-stub"),
+        "Fstab" => t!("page-installation-module-fstab"),
+        "GRUB2" => t!("page-installation-module-grub2"),
+        "InitialSetup" => t!("page-installation-module-initial-setup"),
+        "Language" => t!("page-installation-module-language"),
+        "PrepareFedora" => t!("page-installation-module-prepare-fedora"),
+        "ReinstallKernel" => t!("page-installation-module-reinstall-kernel"),
+        "Script" => t!("page-installation-module-script"),
+        "SELinux" => t!("page-installation-module-selinux"),
+        _ => module.to_owned(),
     }
 }
 

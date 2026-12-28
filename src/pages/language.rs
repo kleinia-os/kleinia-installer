@@ -17,13 +17,6 @@ taidan_proc_macros::comptime_localedef_langrows!(LANGUAGE_ROWS);
 
 const DEFAULT_LOCALE: &str = "en_US";
 
-/// Shown first, in this order: the main locales of the languages the installer is translated to.
-const FEATURED_LOCALES: &[&str] = &[
-    "zh_CN", "en_US", "zh_TW", "ja_JP", "ko_KR", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR",
-    "ru_RU", "nl_NL", "pl_PL", "sv_SE", "fi_FI", "cs_CZ", "tr_TR", "vi_VN", "id_ID", "th_TH",
-    "ar_EG", "oc_FR", "yue_HK",
-];
-
 /// A language as it is listed: both parts are written in the language itself.
 struct Choice {
     language: &'static LanguageRow,
@@ -54,20 +47,81 @@ impl Choice {
         }
     }
 
+    /// The locales that can be offered, ordered like the languages they translate.
+    ///
+    /// Every locale of the system archive resolves to the language it would be shown in; only
+    /// those with a released language are listed, and only the first locale of each, so a
+    /// language never appears twice through two of its regions.
     fn list() -> Vec<Self> {
-        let rank = |language: &LanguageRow| {
-            FEATURED_LOCALES
+        let mut choices: Vec<(LanguageIdentifier, Self)> = vec![];
+        for language in LANGUAGE_ROWS.iter() {
+            let Some(released) = resolve_released(language.locale) else {
+                continue;
+            };
+            if choices.iter().any(|(seen, _)| *seen == released) {
+                continue;
+            }
+            choices.push((released, Self::new(language)));
+        }
+        choices.sort_by_key(|(released, _)| {
+            crate::RELEASED_LANGS
                 .iter()
-                .position(|locale| *locale == language.locale)
-                .unwrap_or(FEATURED_LOCALES.len())
-        };
-        LANGUAGE_ROWS
-            .iter()
-            // a joke translation this build does not have
-            .filter(|language| language.locale != "en-owo")
-            .sorted_by_key(|language| rank(language))
-            .map(Self::new)
-            .collect()
+                .position(|lang| lang == released)
+                .unwrap_or(usize::MAX)
+        });
+        choices.into_iter().map(|(_, choice)| choice).collect()
+    }
+}
+
+/// The released language a POSIX locale is shown in, or `None` when this build has no complete
+/// translation for it.
+///
+/// A locale is matched by its language and by the script the locale solver settles that language
+/// on, so `zh_CN` and `zh_SG` are shown as `zh-Hans` while `zh_TW` is not: it settles on
+/// `zh-Hant`, which has no complete translation. The region is not part of the match, as a
+/// language has a single translation in this build.
+pub(crate) fn resolve_released(locale: &str) -> Option<LanguageIdentifier> {
+    let locale = locale.parse::<LanguageIdentifier>().ok()?;
+    if let Some(released) = crate::RELEASED_LANGS
+        .iter()
+        .find(|released| **released == locale)
+    {
+        return Some(released.clone());
+    }
+    // The script the solver settles the language on, once the locale itself is skipped: `zh_CN`
+    // settles on `zh-Hans`, `zh_TW` on `zh-Hant`.
+    let settled = crate::LOCALE_SOLVER
+        .solve_locale(locale.clone())
+        .into_iter()
+        .filter(|solved| solved.language == locale.language)
+        .find_map(|solved| solved.script);
+    crate::RELEASED_LANGS
+        .iter()
+        .find(|released| {
+            released.language == locale.language
+                && match (&released.script, &settled) {
+                    (Some(released_script), Some(settled)) => released_script == settled,
+                    // only a language written in the same script can stand in for the locale
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        })
+        .cloned()
+}
+
+/// The direction text runs in for a language.
+///
+/// The languages written right to left are the ones whose own script is an RTL script; a language
+/// whose script is written either way, such as Kurdish, is listed by the script the translation
+/// uses here.
+fn text_direction_for(lang: &LanguageIdentifier) -> gtk::TextDirection {
+    const RIGHT_TO_LEFT: &[&str] = &[
+        "ar", "arc", "ckb", "dv", "fa", "he", "iw", "ks", "ku", "ps", "sd", "ug", "ur", "yi",
+    ];
+    if RIGHT_TO_LEFT.contains(&lang.language.as_str()) {
+        gtk::TextDirection::Rtl
+    } else {
+        gtk::TextDirection::Ltr
     }
 }
 
@@ -309,47 +363,58 @@ impl LanguagePage {
 
 /// The choice for the locale the session runs in.
 fn initial_choice(choices: &[Choice]) -> usize {
-    let position = |locale: &str| {
-        choices
-            .iter()
-            .position(|choice| choice.language.locale == locale)
-    };
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let session_lang = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
         .find(|value| !value.is_empty())
-        .and_then(|value| position(value.split(['.', '@']).next().unwrap_or_default()))
-        .or_else(|| position(DEFAULT_LOCALE))
+        .and_then(|value| resolve_released(value.split(['.', '@']).next().unwrap_or_default()));
+    session_lang
+        .and_then(|wanted| {
+            choices.iter().position(|choice| {
+                resolve_released(choice.language.locale).is_some_and(|released| released == wanted)
+            })
+        })
+        .or_else(|| {
+            choices
+                .iter()
+                .position(|choice| choice.language.locale == DEFAULT_LOCALE)
+        })
         .unwrap_or_default()
 }
 
+/// Show the interface in the released language of `lang`, and remember its locale for the system
+/// that is about to be installed.
 fn set_lang(lang: &LanguageRow) {
     tracing::info!(lang.locale, "Using selected locale");
-    let Ok(locale) = lang
-        .locale
-        .parse::<LanguageIdentifier>()
-        .inspect_err(|e| tracing::error!(?e, "Cannot apply language"))
-    else {
+    let Some(released) = resolve_released(lang.locale) else {
+        tracing::error!(
+            lang.locale,
+            "No complete translation for the selected locale"
+        );
         return;
     };
-    let mut locales = crate::LOCALE_SOLVER
-        .solve_locale(locale)
-        .into_iter()
-        .filter(|li| crate::AVAILABLE_LANGS.contains(li))
-        .collect_vec();
     let loader = i18n_embed::fluent::fluent_language_loader!();
-    if locales.is_empty() {
-        locales.push(i18n_embed::LanguageLoader::fallback_language(&loader).clone());
+    let fallback = i18n_embed::LanguageLoader::fallback_language(&loader).clone();
+    let mut locales = vec![released.clone()];
+    if released != fallback {
+        locales.push(fallback);
     }
     i18n_embed::LanguageLoader::load_languages(&loader, &crate::Localizations, &locales)
         .expect("fail to load languages");
+    // a right-to-left language has to flip the layout as well as the text
+    gtk::Widget::set_default_direction(text_direction_for(&released));
     *crate::LL.write() = loader;
+    // the locale, not the language, is what the installed system is told
     APPLICATION_STATE.write().lang = Some(lang.locale.to_owned());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lang(tag: &str) -> LanguageIdentifier {
+        tag.parse().expect("valid language tag")
+    }
 
     #[test]
     fn display_names_are_split() {
@@ -360,10 +425,54 @@ mod tests {
     }
 
     #[test]
-    fn featured_locales_exist_and_come_first() {
+    fn locales_resolve_to_their_released_language() {
+        assert_eq!(resolve_released("zh_CN"), Some(lang("zh-Hans")));
+        assert_eq!(resolve_released("en_US"), Some(lang("en-US")));
+        // `zh-Hant` has no complete translation
+        assert_eq!(resolve_released("zh_TW"), None);
+        assert_eq!(resolve_released("de_DE"), None);
+        assert_eq!(resolve_released("not-a-locale"), None);
+    }
+
+    #[test]
+    fn released_languages_are_listed() {
         let choices = Choice::list();
-        for (locale, choice) in FEATURED_LOCALES.iter().zip(&choices) {
-            assert_eq!(*locale, choice.language.locale);
-        }
+        let listed = choices
+            .iter()
+            .map(|choice| resolve_released(choice.language.locale).expect("listed locales resolve"))
+            .collect::<Vec<_>>();
+        assert_eq!(listed, *crate::RELEASED_LANGS);
+        assert_eq!(
+            choices.first().map(|choice| choice.language.locale),
+            Some("en_US")
+        );
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice.language.locale == "zh_CN")
+        );
+    }
+
+    #[test]
+    fn untranslated_languages_are_not_listed() {
+        let listed = |locale: &str| {
+            Choice::list()
+                .iter()
+                .any(|choice| choice.language.locale == locale)
+        };
+        assert!(!listed("zh_TW"), "zh-Hant has no complete translation");
+        assert!(!listed("en-owo"), "a joke translation is not released");
+        assert!(!listed("ja_JP"));
+    }
+
+    #[test]
+    fn right_to_left_languages_flip_the_layout() {
+        assert_eq!(text_direction_for(&lang("en-US")), gtk::TextDirection::Ltr);
+        assert_eq!(
+            text_direction_for(&lang("zh-Hans")),
+            gtk::TextDirection::Ltr
+        );
+        assert_eq!(text_direction_for(&lang("ar")), gtk::TextDirection::Rtl);
+        assert_eq!(text_direction_for(&lang("he-IL")), gtk::TextDirection::Rtl);
     }
 }

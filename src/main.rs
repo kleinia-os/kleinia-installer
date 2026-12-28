@@ -3,6 +3,7 @@ mod app;
 mod brand;
 #[cfg_attr(feature = "demo", allow(dead_code))]
 mod cfg;
+mod i18n;
 mod pages;
 mod prelude;
 mod state;
@@ -48,12 +49,29 @@ static AVAILABLE_LANGS: LazyLock<Vec<i18n_embed::unic_langid::LanguageIdentifier
         langs
     });
 
+/// The languages this build offers, in the order they are listed: the reference translation
+/// first, the rest by tag. A language is offered only once its translation is complete; see
+/// [`i18n`] for what that means.
+static RELEASED_LANGS: LazyLock<Vec<i18n_embed::unic_langid::LanguageIdentifier>> =
+    LazyLock::new(|| {
+        let mut langs = AVAILABLE_LANGS
+            .iter()
+            .filter(|lang| i18n::is_releasable(&lang.to_string()))
+            .cloned()
+            .collect_vec();
+        langs.sort_by_key(|lang| {
+            let tag = lang.to_string();
+            (tag != i18n::REFERENCE_LANG, tag)
+        });
+        langs
+    });
+
 fn handle_l10n() -> i18n_embed::fluent::FluentLanguageLoader {
     use i18n_embed::LanguageLoader;
     let loader = i18n_embed::fluent::fluent_language_loader!();
     let mut langs = poly_l10n::system_want_langids()
-        .flat_map(|li| LOCALE_SOLVER.solve_locale(li))
-        .filter(|li| AVAILABLE_LANGS.contains(li))
+        .filter_map(|li| pages::language::resolve_released(&li.to_string()))
+        .unique()
         .collect_vec();
     if langs.is_empty() {
         langs = vec![loader.fallback_language().clone()];

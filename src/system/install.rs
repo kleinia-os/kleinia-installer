@@ -3,10 +3,13 @@ use crate::cfg::{CopyMode, InstallationType};
 use crate::prelude::*;
 use ipc_channel::{IpcError, ipc::IpcOneShotServer};
 use libreadymade::{
-    backend::provisioners::{
-        DiskProvisioner, FileSystemProvisioner,
-        disk::{manual::Manual, repart::Repart},
-        filesystem::{Bootc, Copy},
+    backend::{
+        postinstall::{Module, language},
+        provisioners::{
+            DiskProvisioner, FileSystemProvisioner,
+            disk::{manual::Manual, repart::Repart},
+            filesystem::{Bootc, Copy},
+        },
     },
     consts::{LIVE_BASE, ROOTFS_BASE},
     playbook::{EncryptionConfig, Phase, Playbook, PlaybookProgress},
@@ -128,8 +131,31 @@ fn to_playbook(request: &InstallRequest) -> Result<Playbook> {
         encryption,
         disk_provisioner,
         filesystem_provisioner,
-        postinstall: config.postinstall.clone(),
+        postinstall: with_language(&config.postinstall, state.lang.as_deref()),
     })
+}
+
+/// The post-install modules with the language the user picked in the interface.
+///
+/// The system being installed has to end up with the same locale as the installer, whether or not
+/// the configuration lists a `Language` module: an existing one is overwritten and a missing one is
+/// appended at the end, so nothing else about the configured order changes.
+fn with_language(postinstall: &[Module], lang: Option<&str>) -> Vec<Module> {
+    let mut modules = postinstall.to_vec();
+    let Some(lang) = lang else {
+        return modules;
+    };
+    let module = Module::Language(language::Language {
+        lang: lang.to_owned(),
+    });
+    match modules
+        .iter_mut()
+        .find(|configured| matches!(configured, Module::Language(_)))
+    {
+        Some(configured) => *configured = module,
+        None => modules.push(module),
+    }
+    modules
 }
 
 fn determine_copy_source() -> String {
@@ -368,6 +394,40 @@ mod tests {
 
         let dual = request(InstallationType::DualBoot(0), CopyMode::Bootc);
         assert!(to_playbook(&dual).is_err());
+    }
+
+    #[test]
+    fn the_chosen_language_reaches_the_installed_system() {
+        let language_of = |modules: &[Module]| {
+            modules.iter().find_map(|module| match module {
+                Module::Language(module) => Some(module.lang.clone()),
+                _ => None,
+            })
+        };
+
+        // an existing module is overwritten, everything else stays where it is
+        let mut request = request(InstallationType::WholeDisk, CopyMode::Bootc);
+        request.config.postinstall = vec![
+            Module::Language(language::Language {
+                lang: "en_US".to_owned(),
+            }),
+            Module::Fstab(libreadymade::backend::postinstall::fstab::Fstab),
+        ];
+        request.state.lang = Some("zh_CN".to_owned());
+        let playbook = to_playbook(&request).unwrap();
+        assert_eq!(language_of(&playbook.postinstall).as_deref(), Some("zh_CN"));
+        assert_eq!(playbook.postinstall.len(), 2);
+        assert!(matches!(playbook.postinstall[1], Module::Fstab(_)));
+
+        // a configuration without the module gets one appended
+        request.config.postinstall.clear();
+        let playbook = to_playbook(&request).unwrap();
+        assert_eq!(language_of(&playbook.postinstall).as_deref(), Some("zh_CN"));
+        assert_eq!(playbook.postinstall.len(), 1);
+
+        // without a selection nothing is added
+        request.state.lang = None;
+        assert!(to_playbook(&request).unwrap().postinstall.is_empty());
     }
 
     #[test]
