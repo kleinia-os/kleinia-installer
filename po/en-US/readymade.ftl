@@ -127,8 +127,8 @@ page-confirmation-encryption-password = On, password at startup
 page-confirmation-erase = Erase and Install
 page-confirmation-install = Install
 
-dialog-confirm-warn-efipartfound-title = Erase the EFI partition too?
-dialog-confirm-warn-efipartfound-desc = { $disk } contains an EFI partition. Systems on other disks may rely on it to start, and they will no longer start once it is erased. This can’t be undone.
+dialog-confirm-warn-efipartfound-title = The EFI partition on this disk will be erased
+dialog-confirm-warn-efipartfound-desc = { $disk } has an EFI partition. Erasing the disk wipes it along with everything else and creates a new, empty one. This can’t be undone.
 dialog-confirm-warn-efipartfound-cancel = Go Back
 dialog-confirm-warn-efipartfound-confirm = Erase and Install
 

@@ -331,7 +331,8 @@ fn last_checks(disk: &Disk, whole_disk: bool) -> Result<bool, DiskProblem> {
         .map_err(|err| DiskProblem::CheckFailed(format!("{err:#}")))
 }
 
-/// Systems on other disks may boot from the EFI partition of this one.
+/// A whole-disk installation recreates every partition of the target disk, so its EFI partition is
+/// erased together with whatever boot loader it holds; the user is asked to confirm that.
 fn ask_about_efi(page: &adw::NavigationPage, sender: &ComponentSender<ConfirmationPage>) {
     let dialog = adw::AlertDialog::new(
         Some(&t!("dialog-confirm-warn-efipartfound-title")),

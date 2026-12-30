@@ -128,8 +128,8 @@ page-confirmation-encryption-password = 开启，启动时输入密码
 page-confirmation-erase = 抹掉并安装
 page-confirmation-install = 安装
 
-dialog-confirm-warn-efipartfound-title = 连同 EFI 分区一起抹掉？
-dialog-confirm-warn-efipartfound-desc = { $disk } 上有一个 EFI 分区。其他磁盘上的系统可能要靠它启动，抹掉后那些系统将无法启动。这个操作无法撤销。
+dialog-confirm-warn-efipartfound-title = 这块盘上的 EFI 分区将被抹掉
+dialog-confirm-warn-efipartfound-desc = { $disk } 上有一个 EFI 分区，抹掉整块盘会连同其余内容一起清除它，再新建一个空白的。这个操作无法撤销。
 dialog-confirm-warn-efipartfound-cancel = 返回
 dialog-confirm-warn-efipartfound-confirm = 抹掉并安装
 
