@@ -8,6 +8,7 @@ use efi_stub::EfiStub;
 use enum_dispatch::enum_dispatch;
 use fstab::Fstab;
 use grub2::GRUB2;
+use hostname::Hostname;
 use initial_setup::InitialSetup;
 use language::Language;
 use prepare_fedora::PrepareFedora;
@@ -23,6 +24,7 @@ pub mod dracut;
 pub mod efi_stub;
 pub mod fstab;
 pub mod grub2;
+pub mod hostname;
 pub mod initial_setup;
 pub mod language;
 pub mod prepare_fedora;
@@ -75,6 +77,7 @@ pub enum Module {
     EfiStub,
     InitialSetup,
     Language,
+    Hostname,
     CryptSetup,
     Script,
     Fstab,
