@@ -132,7 +132,7 @@ impl Component for InstallCustomPage {
                         #[watch]
                         set_label: &t!("next"),
                         connect_clicked[sender] => move |_| {
-                            sender.output(AppMsg::GoTo(Page::Confirmation)).unwrap();
+                            sender.output(AppMsg::GoTo(Page::Hostname)).unwrap();
                         },
                     },
                 },

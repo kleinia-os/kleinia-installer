@@ -265,7 +265,7 @@ impl SimpleComponent for EncryptionPage {
                 state.tpm = self.encrypt && self.tpm;
                 state.encryption_key = self.encrypt.then(|| self.password.clone());
                 drop(state);
-                sender.output(AppMsg::GoTo(Page::Confirmation)).unwrap();
+                sender.output(AppMsg::GoTo(Page::Hostname)).unwrap();
             }
         }
     }

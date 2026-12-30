@@ -12,6 +12,7 @@ pub struct ApplicationState {
     pub encryption_key: Option<String>,
     pub tpm: bool,
     pub lang: Option<String>,
+    pub hostname: Option<String>,
     pub installation_type: Option<InstallationType>,
 }
 

@@ -550,6 +550,7 @@ fn translate_module(module: &str) -> String {
         "EfiStub" => t!("page-installation-module-efi-stub"),
         "Fstab" => t!("page-installation-module-fstab"),
         "GRUB2" => t!("page-installation-module-grub2"),
+        "Hostname" => t!("page-installation-module-hostname"),
         "InitialSetup" => t!("page-installation-module-initial-setup"),
         "Language" => t!("page-installation-module-language"),
         "PrepareFedora" => t!("page-installation-module-prepare-fedora"),

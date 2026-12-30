@@ -108,6 +108,13 @@ page-encryption-hint-fair = Good enough. A longer one is safer
 page-encryption-hint-strong = Strong password
 page-encryption-warning = Keep the password safe. If you forget it, nobody can recover the disk.
 
+# Host name
+page-hostname = Host name
+page-hostname-title = Name this computer
+page-hostname-subtitle = Other devices on the network see this name. Leave it empty to use the default.
+page-hostname-entry = Computer name
+page-hostname-hint-invalid = Use 1 to 63 letters, digits or hyphens, and start and end with a letter or digit.
+
 # Confirmation
 page-confirmation = Confirm
 page-confirmation-title = Erase { $disk } and install?
@@ -119,6 +126,8 @@ page-confirmation-custom-note = Existing files on these partitions may be overwr
 page-confirmation-system = System
 page-confirmation-disk = Disk
 page-confirmation-type = Installation type
+page-confirmation-hostname = Computer name
+page-confirmation-hostname-default = Default
 page-confirmation-partitions = Partitions
 page-confirmation-encryption = Disk encryption
 page-confirmation-encryption-off = Off
@@ -148,6 +157,7 @@ page-installation-module-prepare-fedora = Preparing package sources
 page-installation-module-efi-stub = Setting up the EFI boot entry
 page-installation-module-initial-setup = Preparing the first start
 page-installation-module-language = Setting the language
+page-installation-module-hostname = Setting the computer name
 page-installation-module-crypt-setup = Setting up disk encryption
 page-installation-module-script = Running the configuration script
 page-installation-module-fstab = Writing the disk table

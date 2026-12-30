@@ -4,7 +4,7 @@ use crate::prelude::*;
 use ipc_channel::{IpcError, ipc::IpcOneShotServer};
 use libreadymade::{
     backend::{
-        postinstall::{Module, language},
+        postinstall::{Module, hostname, language},
         provisioners::{
             DiskProvisioner, FileSystemProvisioner,
             disk::{manual::Manual, repart::Repart},
@@ -131,7 +131,10 @@ fn to_playbook(request: &InstallRequest) -> Result<Playbook> {
         encryption,
         disk_provisioner,
         filesystem_provisioner,
-        postinstall: with_language(&config.postinstall, state.lang.as_deref()),
+        postinstall: with_hostname(
+            &with_language(&config.postinstall, state.lang.as_deref()),
+            state.hostname.as_deref(),
+        ),
     })
 }
 
@@ -151,6 +154,28 @@ fn with_language(postinstall: &[Module], lang: Option<&str>) -> Vec<Module> {
     match modules
         .iter_mut()
         .find(|configured| matches!(configured, Module::Language(_)))
+    {
+        Some(configured) => *configured = module,
+        None => modules.push(module),
+    }
+    modules
+}
+
+/// The post-install modules with the host name the user typed in the interface.
+///
+/// Leaving the name empty is a choice of its own: no `Hostname` module is added then, and the
+/// installed system keeps whatever default host name it brings.
+fn with_hostname(postinstall: &[Module], name: Option<&str>) -> Vec<Module> {
+    let mut modules = postinstall.to_vec();
+    let Some(name) = name else {
+        return modules;
+    };
+    let module = Module::Hostname(hostname::Hostname {
+        name: name.to_owned(),
+    });
+    match modules
+        .iter_mut()
+        .find(|configured| matches!(configured, Module::Hostname(_)))
     {
         Some(configured) => *configured = module,
         None => modules.push(module),
@@ -449,6 +474,46 @@ mod tests {
 
         // without a selection nothing is added
         request.state.lang = None;
+        assert!(to_playbook(&request).unwrap().postinstall.is_empty());
+    }
+
+    #[test]
+    fn the_chosen_hostname_reaches_the_installed_system() {
+        let hostname_of = |modules: &[Module]| {
+            modules.iter().find_map(|module| match module {
+                Module::Hostname(module) => Some(module.name.clone()),
+                _ => None,
+            })
+        };
+
+        // an existing module is overwritten, everything else stays where it is
+        let mut request = request(InstallationType::WholeDisk, CopyMode::Bootc);
+        request.config.postinstall = vec![
+            Module::Hostname(libreadymade::backend::postinstall::hostname::Hostname {
+                name: "old-name".to_owned(),
+            }),
+            Module::Fstab(libreadymade::backend::postinstall::fstab::Fstab),
+        ];
+        request.state.hostname = Some("my-kleinia".to_owned());
+        let playbook = to_playbook(&request).unwrap();
+        assert_eq!(
+            hostname_of(&playbook.postinstall).as_deref(),
+            Some("my-kleinia")
+        );
+        assert_eq!(playbook.postinstall.len(), 2);
+        assert!(matches!(playbook.postinstall[1], Module::Fstab(_)));
+
+        // a configuration without the module gets one appended
+        request.config.postinstall.clear();
+        let playbook = to_playbook(&request).unwrap();
+        assert_eq!(
+            hostname_of(&playbook.postinstall).as_deref(),
+            Some("my-kleinia")
+        );
+        assert_eq!(playbook.postinstall.len(), 1);
+
+        // an empty name means the default, so nothing is added
+        request.state.hostname = None;
         assert!(to_playbook(&request).unwrap().postinstall.is_empty());
     }
 

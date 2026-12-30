@@ -109,6 +109,13 @@ page-encryption-hint-fair = 可以使用，更长会更安全
 page-encryption-hint-strong = 密码强度很好
 page-encryption-warning = 请保管好密码。忘记后，任何人都无法恢复磁盘里的内容。
 
+# 主机名
+page-hostname = 主机名
+page-hostname-title = 给这台电脑起个名字
+page-hostname-subtitle = 网络上的其他设备会看到这个名字。留空则使用默认值。
+page-hostname-entry = 电脑名称
+page-hostname-hint-invalid = 只能使用 1 到 63 个字母、数字或连字符，并以字母或数字开头和结尾。
+
 # 确认
 page-confirmation = 确认
 page-confirmation-title = 抹掉 { $disk } 并安装？
@@ -120,6 +127,8 @@ page-confirmation-custom-note = 这些分区上的现有文件可能会被覆盖
 page-confirmation-system = 系统
 page-confirmation-disk = 磁盘
 page-confirmation-type = 安装方式
+page-confirmation-hostname = 电脑名称
+page-confirmation-hostname-default = 默认
 page-confirmation-partitions = 分区
 page-confirmation-encryption = 磁盘加密
 page-confirmation-encryption-off = 不加密
@@ -149,6 +158,7 @@ page-installation-module-prepare-fedora = 正在准备软件源
 page-installation-module-efi-stub = 正在设置 EFI 启动项
 page-installation-module-initial-setup = 正在准备首次启动
 page-installation-module-language = 正在设置系统语言
+page-installation-module-hostname = 正在设置电脑名称
 page-installation-module-crypt-setup = 正在配置磁盘加密
 page-installation-module-script = 正在运行配置脚本
 page-installation-module-fstab = 正在写入磁盘挂载表

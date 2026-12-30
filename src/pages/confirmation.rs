@@ -288,6 +288,13 @@ impl ConfirmationPage {
                 t!("page-confirmation-type"),
                 installation_type_name(installation_type),
             ),
+            (
+                t!("page-confirmation-hostname"),
+                state
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| t!("page-confirmation-hostname-default")),
+            ),
         ];
         if installation_type != InstallationType::Custom {
             rows.push((

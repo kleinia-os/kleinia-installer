@@ -4,6 +4,7 @@ pub mod confirmation;
 pub mod destination;
 pub mod encryption;
 pub mod failure;
+pub mod hostname;
 pub mod installation;
 pub mod installationtype;
 pub mod installcustom;
