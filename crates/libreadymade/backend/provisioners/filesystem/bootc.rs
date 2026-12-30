@@ -2,6 +2,7 @@ use crate::{
     backend::{mounts::generate_cryptdata, provisioners::filesystem::FileSystemProvisionerModule},
     prelude::*,
 };
+use std::ffi::OsString;
 
 /// The device a filesystem is mounted from, from the output of
 /// `findmnt --noheadings --output SOURCE <mountpoint>`.
@@ -49,6 +50,9 @@ fn run_command(command: &str, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// A stand-in for [`run_command`]: runs `command` with `args` and returns its standard output.
+type Runner<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Vec<u8>>;
+
 /// The mount specification of the target root filesystem, in the form `bootc` wants for
 /// `--root-mount-spec`: `UUID=<uuid>`.
 ///
@@ -69,10 +73,7 @@ fn run_command(command: &str, args: &[&str]) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Returns an error if the device of `target_root` or its UUID cannot be determined.
-fn root_mount_spec_with(
-    target_root: &Path,
-    run: &dyn Fn(&str, &[&str]) -> Result<Vec<u8>>,
-) -> Result<String> {
+fn root_mount_spec_with(target_root: &Path, run: Runner<'_>) -> Result<String> {
     let mountpoint = target_root.to_str().unwrap_or_default();
     let source_stdout = run(
         "findmnt",
@@ -102,7 +103,11 @@ pub struct Bootc {
     pub imgref: String,
     pub target_imgref: Option<String>,
     pub enforce_sigpolicy: bool,
+    /// Kernel arguments of the installed system, each one passed to `bootc` as an `--karg`.
     pub kargs: Vec<String>,
+    /// Options of `bootc install to-filesystem`, passed on unchanged and exactly once. The target
+    /// root is the only positional argument that command accepts, so every entry has to be an
+    /// option, and `bootc` rejects the call otherwise.
     pub args: Vec<String>,
 }
 
@@ -121,32 +126,22 @@ impl Bootc {
     /// `bootc install to-filesystem` fails to run or exits unsuccessfully.
     #[allow(clippy::unwrap_in_result, clippy::needless_pass_by_value)]
     pub fn bootc_copy(&self, target_root: &Path, cryptdata: Option<CryptData>) -> Result<()> {
-        let imgref = &self.imgref;
-        let target_imgref = &self.target_imgref;
-        let enforce_sigpolicy = &self.enforce_sigpolicy;
-        let args = &self.args;
         let mount_spec = root_mount_spec(target_root)?;
 
+        // The arguments carry image references, UUIDs and `rd.luks.name`/`rd.luks.options` only, so
+        // they can be logged as they are: the passphrase travels to `systemd-repart` and `bootc`
+        // through the key file, never on a command line.
+        let argv = self.install_args(&mount_spec, cryptdata.as_ref(), target_root);
+
         tracing::info!(
-            imgref = %imgref,
+            imgref = %self.imgref,
             target_root = %target_root.display(),
             %mount_spec,
+            ?argv,
             "Running `bootc install to-filesystem`"
         );
 
-        let bootc_result = std::process::Command::new("bootc")
-            .args(["install", "to-filesystem", "--source-imgref", imgref])
-            .args(["--root-mount-spec", &mount_spec])
-            .args(
-                (cryptdata.iter())
-                    .flat_map(|data| data.cmdline_opts.iter().flat_map(|opt| ["--karg", opt])),
-            )
-            .arg(target_root)
-            .args((target_imgref.iter()).flat_map(|a| ["--target-imgref", a]))
-            .args(args.iter().flat_map(|e| ["--karg", e]))
-            .args(enforce_sigpolicy.then_some("--enforce-container-sigpolicy"))
-            .args(args.iter())
-            .status();
+        let bootc_result = std::process::Command::new("bootc").args(&argv).status();
 
         match bootc_result {
             Ok(status) => {
@@ -160,6 +155,61 @@ impl Bootc {
         }
 
         Ok(())
+    }
+
+    /// The arguments of the `bootc install to-filesystem` call that copies the image into the
+    /// target, in the order `bootc` receives them.
+    ///
+    /// `bootc` takes no global options, and `install` takes none either, so the call is the
+    /// subcommand, its options and the one positional argument it accepts, the target root.
+    /// Options may stand anywhere on that command line; the order here is a convention of this
+    /// method:
+    ///
+    /// - `self.args` come first, unchanged and once each. They are options of `install
+    ///   to-filesystem` that the configuration asks for verbatim, so the options this method adds
+    ///   follow them, and neither side repeats the other by accident.
+    /// - the source image and the root mount specification follow. The specification is read from
+    ///   the superblock of the target (see [`root_mount_spec_with`]) and has to describe the
+    ///   filesystem that is on the device now, so it is never left to a configured argument. The
+    ///   kernel arguments that let the installed system unlock an encrypted root come next, as
+    ///   `--karg` pairs.
+    /// - the target root, the target image reference, `self.kargs` as further `--karg` pairs and
+    ///   the signature policy switch close the call.
+    fn install_args(
+        &self,
+        mount_spec: &str,
+        cryptdata: Option<&CryptData>,
+        target_root: &Path,
+    ) -> Vec<OsString> {
+        let mut argv = vec![OsString::from("install"), OsString::from("to-filesystem")];
+        argv.extend(self.args.iter().map(OsString::from));
+        argv.extend([
+            OsString::from("--source-imgref"),
+            OsString::from(&self.imgref),
+            OsString::from("--root-mount-spec"),
+            OsString::from(mount_spec),
+        ]);
+        argv.extend(
+            cryptdata
+                .into_iter()
+                .flat_map(|data| data.cmdline_opts.iter())
+                .flat_map(|opt| [OsString::from("--karg"), OsString::from(opt)]),
+        );
+        argv.push(target_root.as_os_str().to_owned());
+        argv.extend(
+            self.target_imgref
+                .iter()
+                .flat_map(|imgref| [OsString::from("--target-imgref"), OsString::from(imgref)]),
+        );
+        argv.extend(
+            self.kargs
+                .iter()
+                .flat_map(|karg| [OsString::from("--karg"), OsString::from(karg)]),
+        );
+        if self.enforce_sigpolicy {
+            argv.push(OsString::from("--enforce-container-sigpolicy"));
+        }
+        argv
     }
 
     /// Bind `dir` onto itself, so that `bootc` sees it as a mount point of the target root.
@@ -336,7 +386,7 @@ impl FileSystemProvisionerModule for Bootc {
 
 #[cfg(test)]
 mod tests {
-    use super::{root_mount_spec_with, source_device, uuid_of_blkid};
+    use super::{Bootc, root_mount_spec_with, source_device, uuid_of_blkid};
     use crate::prelude::*;
     use std::cell::RefCell;
 
@@ -454,6 +504,120 @@ mod tests {
             Some("1b2c3d4e-0000-4000-8000-0123456789ab")
         );
         assert_eq!(uuid_of_blkid(b"\n").as_deref(), None);
+    }
+
+    const SPEC: &str = "UUID=1b2c3d4e-0000-4000-8000-0123456789ab";
+    const LUKS_KARG: &str = "rd.luks.name=1b2c3d4e-0000-4000-8000-0123456789ab=root";
+
+    fn bootc(kargs: &[&str], args: &[&str]) -> Bootc {
+        Bootc {
+            imgref: "containers-storage:ghcr.io/kleinia-os/kleinia:testing".to_owned(),
+            target_imgref: Some("ghcr.io/kleinia-os/kleinia:testing".to_owned()),
+            enforce_sigpolicy: true,
+            kargs: kargs.iter().map(|karg| (*karg).to_owned()).collect(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        }
+    }
+
+    fn cryptdata() -> CryptData {
+        CryptData {
+            cmdline_opts: vec![LUKS_KARG.to_owned()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn passes_bootc_args_once_as_options_and_kargs_as_karg() {
+        let argv = bootc(
+            &["quiet", "console=tty0"],
+            &["--disable-selinux", "--stateroot", "probe"],
+        )
+        .install_args(SPEC, Some(&cryptdata()), Path::new("/tmp/rmd-xyz"));
+
+        assert_eq!(
+            argv,
+            [
+                "install",
+                "to-filesystem",
+                "--disable-selinux",
+                "--stateroot",
+                "probe",
+                "--source-imgref",
+                "containers-storage:ghcr.io/kleinia-os/kleinia:testing",
+                "--root-mount-spec",
+                SPEC,
+                "--karg",
+                LUKS_KARG,
+                "/tmp/rmd-xyz",
+                "--target-imgref",
+                "ghcr.io/kleinia-os/kleinia:testing",
+                "--karg",
+                "quiet",
+                "--karg",
+                "console=tty0",
+                "--enforce-container-sigpolicy",
+            ]
+        );
+
+        // Each configured option is passed once, and none of them ends up as a kernel argument.
+        let options = ["--disable-selinux", "--stateroot", "probe"];
+        let text = argv
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect_vec();
+        for option in options {
+            assert_eq!(
+                text.iter().filter(|arg| **arg == option).count(),
+                1,
+                "{option}"
+            );
+        }
+        for pair in text.windows(2) {
+            assert!(
+                pair[0] != "--karg" || !options.contains(&pair[1].as_str()),
+                "a configured option became a kernel argument: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_bootc_args_and_kargs_leave_the_command_line_as_it_is() {
+        let argv = bootc(&[], &[]).install_args(SPEC, None, Path::new("/tmp/rmd-xyz"));
+        assert_eq!(
+            argv,
+            [
+                "install",
+                "to-filesystem",
+                "--source-imgref",
+                "containers-storage:ghcr.io/kleinia-os/kleinia:testing",
+                "--root-mount-spec",
+                SPEC,
+                "/tmp/rmd-xyz",
+                "--target-imgref",
+                "ghcr.io/kleinia-os/kleinia:testing",
+                "--enforce-container-sigpolicy",
+            ]
+        );
+
+        let argv =
+            bootc(&[], &[]).install_args(SPEC, Some(&cryptdata()), Path::new("/tmp/rmd-xyz"));
+        assert_eq!(
+            argv,
+            [
+                "install",
+                "to-filesystem",
+                "--source-imgref",
+                "containers-storage:ghcr.io/kleinia-os/kleinia:testing",
+                "--root-mount-spec",
+                SPEC,
+                "--karg",
+                LUKS_KARG,
+                "/tmp/rmd-xyz",
+                "--target-imgref",
+                "ghcr.io/kleinia-os/kleinia:testing",
+                "--enforce-container-sigpolicy",
+            ]
+        );
     }
 
     /// Reads a UUID out of the superblock of a real block device, which needs the privilege to read
