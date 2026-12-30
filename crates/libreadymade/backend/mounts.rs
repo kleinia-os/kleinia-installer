@@ -219,8 +219,9 @@ pub fn cryptsetup_close(mapper: &str) -> Result<(), color_eyre::eyre::Error> {
 /// `cryptsetup` binary at `cryptsetup`.
 ///
 /// A mapper that cannot be closed is logged and the remaining ones are still closed: the caller
-/// runs this while cleaning up after a failure it has to report itself, and closing the mapper of
-/// a partition that is not open any more is not a reason to skip the others.
+/// runs this while releasing the targets once the installation ended, and the outcome of the
+/// installation is what it reports, so closing the mapper of a partition that is not open any more
+/// is not a reason to skip the others.
 pub(crate) fn close_mappers_with(cryptsetup: &Path, mappers: &[PathBuf]) {
     for mapper in mappers {
         let Some(name) = mapper.file_name().and_then(|name| name.to_str()) else {
@@ -606,8 +607,8 @@ mod tests {
 
     #[test]
     fn close_mappers_with_does_not_fail_on_a_missing_cryptsetup() {
-        // Best effort: the installation has already failed and the caller reports that failure, so
-        // an unavailable `cryptsetup` is only logged here.
+        // Best effort: the installation has ended and the caller reports its outcome, so an
+        // unavailable `cryptsetup` is only logged here.
         let _cache = lock_mapper_cache();
         close_mappers_with(
             Path::new("/nonexistent/cryptsetup"),

@@ -518,8 +518,8 @@ impl Playbook {
             )?),
             None => None,
         };
-        // The targets of a failed installation are unmounted again once the phases below give up,
-        // so the mount points have to survive the closure that runs them.
+        // The targets are released again once the phases below end, successfully or not, so the
+        // mount points have to survive the closure that runs them.
         let mut provisioned: Option<Mounts> = None;
         let result = (|| {
             report_phase(Phase::Disk);
@@ -543,9 +543,15 @@ impl Playbook {
             }
             Ok(())
         })();
-        if result.is_err()
-            && let Some(mounts) = &provisioned
-        {
+        if let Some(mounts) = &provisioned {
+            // The targets are released on every way out, successfully or not: `bootc install
+            // to-filesystem` keeps a mount of the target root under `/run/bootc/storage`, and while
+            // a LUKS mapper stays open its partition stays held by `dm-crypt`, so the kernel
+            // refuses to re-read the partition table and the next installation in the same live
+            // session cannot repartition the disk. Nothing on the disk depends on either: the boot
+            // loader entries and the `crypttab` are written by the time the phases end, and the
+            // installed system unlocks its root from its own initramfs.
+            //
             // The partitions have to be released before their mappers are closed, or the mapper is
             // still held by the mounted filesystem.
             unmount_targets(mounts);
@@ -687,19 +693,23 @@ impl Playbook {
     }
 }
 
-/// Unmount the targets of `mounts` that are still mounted after the installation failed.
+/// Unmount the targets of `mounts` that are still mounted once the installation ended, successfully
+/// or not.
 ///
 /// The playbook cannot unmount through [`Mounts::umount_all`] here: that needs the root the
 /// targets were mounted under, and only the provisioner that mounts them knows it — `bootc`
 /// mounts under a temporary directory that is dropped when it returns, and `bootc install
 /// to-filesystem` keeps a mount of the target root under `/run/bootc/storage` of its own, while
-/// `copy` mounts under `/mnt/custom`. What survives the failure is the mount itself, so the
+/// `copy` mounts under `/mnt/custom`. What survives the installation is the mount itself, so the
 /// targets are looked up in the live mount table by their source device and unmounted where they
 /// are, deepest mount point first so that nested mounts come off before their parents.
 ///
-/// This is best effort. The installation has already failed, and the error that caused it is the
-/// one the user has to see, so a target that cannot be unmounted is only logged. A target left
-/// mounted keeps its device busy, which makes the next attempt in the same live session fail.
+/// This is best effort, and the outcome of the installation is what the caller reports. After a
+/// failure the user has to see the error that caused it, not a cleanup error that would replace
+/// it. After a success the installed system is already complete on the disk, so a mount point that
+/// cannot be released in the live session is not a failed installation; the consequence is that
+/// the next installation in the same session cannot repartition the disk, which a reboot clears.
+/// Every attempt is logged with its mount point, so a leftover is traceable rather than silent.
 fn unmount_targets(mounts: &Mounts) {
     let devices = target_devices(mounts);
     let mount_table = match std::fs::read_to_string("/proc/self/mounts") {
@@ -711,7 +721,7 @@ fn unmount_targets(mounts: &Mounts) {
     };
 
     for mountpoint in target_mountpoints(&devices, &mount_table) {
-        tracing::warn!("Unmounting {:?} after the failed installation", mountpoint);
+        tracing::warn!("Unmounting {:?} after the installation", mountpoint);
         match nix::mount::umount(&mountpoint) {
             Ok(()) => {}
             Err(e) => {
@@ -738,8 +748,8 @@ fn target_devices(mounts: &Mounts) -> Vec<PathBuf> {
     devices
 }
 
-/// Close the LUKS mappers of the targets of `mounts` that are still open after the installation
-/// failed.
+/// Close the LUKS mappers of the targets of `mounts` that are still open once the installation
+/// ended.
 ///
 /// A closed mapper is what frees the partition it was opened from: while the mapper exists, the
 /// partition stays held by `dm-crypt` and the next attempt of the installation cannot overwrite it
@@ -1122,8 +1132,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mappers_of_the_failed_targets_are_released_and_forgotten() {
-        // A partition that was decrypted during the failed run, so it has a mapper in the cache.
+    fn the_mappers_of_the_targets_are_released_and_forgotten() {
+        // A partition that was decrypted during the installation, so it has a mapper in the cache.
         // The mapper does not exist, so closing it fails, which this best effort step only logs.
         let _cache = crate::backend::mounts::lock_mapper_cache();
         let node = "/dev/nonexistent-readymade-encrypted-target";
@@ -1147,7 +1157,7 @@ mod tests {
                 .read()
                 .get(node)
                 .is_none(),
-            "the mapper of the failed target is still cached"
+            "the mapper of the target is still cached"
         );
     }
 
