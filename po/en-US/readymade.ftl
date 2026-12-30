@@ -3,7 +3,7 @@ next = Continue
 # Window
 window-title = Install { $distro }
 quit-title = Quit the installer?
-quit-body = Nothing on your disks has been erased. You can open the installer again from the desktop.
+quit-body = Nothing on your disks has been erased. You can open the installer again from the Kleinia folder in the app grid.
 quit-stay = Keep Installing
 quit-leave = Quit Installer
 quit-busy-title = The installer can’t quit now

@@ -7,7 +7,7 @@ next = 继续
 # 窗口
 window-title = 安装 { $distro }
 quit-title = 退出安装？
-quit-body = 磁盘还没有被抹掉。可以从桌面重新打开安装器。
+quit-body = 磁盘还没有被抹掉。可以从应用列表的 Kleinia 文件夹重新打开安装器。
 quit-stay = 继续安装
 quit-leave = 退出安装
 quit-busy-title = 现在不能退出
