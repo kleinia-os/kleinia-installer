@@ -133,7 +133,7 @@ page-confirmation-partitions = 分区
 page-confirmation-encryption = 磁盘加密
 page-confirmation-encryption-off = 不加密
 page-confirmation-encryption-tpm = 开启，自动解锁
-page-confirmation-encryption-password = 开启，启动时输入密码
+page-confirmation-encryption-password = 开启，每次启动时需要解锁
 page-confirmation-erase = 抹掉并安装
 page-confirmation-install = 安装
 

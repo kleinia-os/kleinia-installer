@@ -132,7 +132,7 @@ page-confirmation-partitions = Partitions
 page-confirmation-encryption = Disk encryption
 page-confirmation-encryption-off = Off
 page-confirmation-encryption-tpm = On, unlocks automatically
-page-confirmation-encryption-password = On, password at startup
+page-confirmation-encryption-password = On, unlocked at every start
 page-confirmation-erase = Erase and Install
 page-confirmation-install = Install
 
