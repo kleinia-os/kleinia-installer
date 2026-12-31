@@ -232,6 +232,28 @@ impl Bootc {
         Ok(())
     }
 
+    /// The mount points of `mountinfo` that are `target` itself or lie below it, deepest first.
+    ///
+    /// `/proc/self/mountinfo` holds the mount point of a line in its fifth field, the fields
+    /// before it being the mount and parent IDs, the device and the root within the filesystem.
+    /// A mount point is compared as it is written there: a mount below the temporary root is one
+    /// the run mounted for it, and those are directories of the playbook, which hold none of the
+    /// characters that mountinfo escapes as an octal value in a field.
+    ///
+    /// Deepest first is the order to unmount in: a mount point inside another has the longer path
+    /// of the two, and taking the parent off first leaves the child pointing into the removed
+    /// temporary root.
+    fn mountpoints_below(mountinfo: &str, target: &Path) -> Vec<String> {
+        let mut mountpoints: Vec<String> = mountinfo
+            .lines()
+            .filter_map(|line| line.split(' ').nth(4))
+            .filter(|mountpoint| Path::new(mountpoint).starts_with(target))
+            .map(str::to_owned)
+            .collect();
+        mountpoints.sort_by_key(|mountpoint| std::cmp::Reverse(mountpoint.len()));
+        mountpoints
+    }
+
     /// Unmount the temporary root `target` and everything the provisioning run mounted for it.
     ///
     /// This runs on the way out of the provisioning run, whether `bootc` succeeded or not, because
@@ -250,15 +272,41 @@ impl Bootc {
             tracing::warn!("Failed to unmount the /var/tmp redirection: {e}");
         }
         if let Err(e) = mounts.umount_all(target) {
-            tracing::warn!(
-                "Failed to unmount the target partitions: {e}, unmounting the temporary root recursively"
-            );
+            // The error of `umount` names its cause but not the mount point it was about, so the
+            // mount points that are still up are read out of the mount table and logged with it:
+            // they are what the recursive unmount below has to take off.
+            let leftover = match std::fs::read_to_string("/proc/self/mountinfo") {
+                Ok(mountinfo) => Self::mountpoints_below(&mountinfo, target),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to read /proc/self/mountinfo to name the mounts left behind: {e}"
+                    );
+                    Vec::new()
+                }
+            };
             let target_str = target.to_str().unwrap_or_default();
-            if let Err(e) = std::process::Command::new("umount")
+            tracing::warn!(
+                "Failed to unmount the target partitions: {e}, {}, unmounting the temporary root {target_str} recursively",
+                if leftover.is_empty() {
+                    "the mount table shows nothing left below it".to_owned()
+                } else {
+                    format!("still mounted below it: {}", leftover.join(", "))
+                }
+            );
+            match std::process::Command::new("umount")
                 .args(["-R", "-l", target_str])
                 .status()
             {
-                tracing::warn!("Failed to run `umount -R -l {target_str}`: {e}");
+                Ok(status) if status.success() => {
+                    tracing::warn!("Unmounted the temporary root {target_str} recursively");
+                }
+                Ok(status) => tracing::error!(
+                    "`umount -R -l {target_str}` failed with {:?}, the temporary root may still be mounted",
+                    status.code()
+                ),
+                Err(e) => tracing::error!(
+                    "Failed to run `umount -R -l {target_str}`: {e}, the temporary root may still be mounted"
+                ),
             }
         }
     }
@@ -504,6 +552,30 @@ mod tests {
             Some("1b2c3d4e-0000-4000-8000-0123456789ab")
         );
         assert_eq!(uuid_of_blkid(b"\n").as_deref(), None);
+    }
+
+    /// The mount points a failed unmount of the temporary root leaves behind are read back out of
+    /// the mount table, deepest first. The sample is the shape of a real `/proc/self/mountinfo`:
+    /// the mount point is the fifth field, and no mount point outside the temporary root belongs
+    /// to it.
+    #[test]
+    fn names_the_mounts_below_the_temporary_root_deepest_first() {
+        let mountinfo = "\
+44 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw
+77 44 254:2 / /tmp/rmd-4JdK2x rw,relatime shared:2 - btrfs /dev/vda3 rw
+78 77 254:2 /subvol/var /tmp/rmd-4JdK2x/var rw,relatime shared:3 - btrfs /dev/vda3 rw
+79 78 254:3 / /tmp/rmd-4JdK2x/var/tmp rw,relatime shared:4 - ext4 /dev/vda4 rw
+80 44 254:9 / /tmp/rmd-keep rw,relatime shared:5 - ext4 /dev/vdb1 rw
+";
+        assert_eq!(
+            Bootc::mountpoints_below(mountinfo, Path::new("/tmp/rmd-4JdK2x")),
+            [
+                "/tmp/rmd-4JdK2x/var/tmp",
+                "/tmp/rmd-4JdK2x/var",
+                "/tmp/rmd-4JdK2x"
+            ]
+        );
+        assert!(Bootc::mountpoints_below(mountinfo, Path::new("/tmp/rmd-absent")).is_empty());
     }
 
     const SPEC: &str = "UUID=1b2c3d4e-0000-4000-8000-0123456789ab";
